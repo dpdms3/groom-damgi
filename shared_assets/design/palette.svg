@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="520" viewBox="0 0 1000 520" role="img" aria-labelledby="title">
+  <title id="title">구름담기 컬러 팔레트</title>
+  <rect width="1000" height="520" fill="#F4F8FB"/>
+  <text x="56" y="72" fill="#17324D" font-family="Pretendard, Segoe UI, sans-serif" font-size="40" font-weight="900">구름담기 컬러 팔레트</text>
+  <g font-family="Pretendard, Segoe UI, sans-serif" font-size="20" font-weight="800">
+    <rect x="56" y="126" width="160" height="220" rx="8" fill="#17324D"/>
+    <text x="56" y="388" fill="#17324D">Ink</text>
+    <text x="56" y="418" fill="#64758A">#17324D</text>
+    <rect x="244" y="126" width="160" height="220" rx="8" fill="#5DADEC"/>
+    <text x="244" y="388" fill="#17324D">Sky Blue</text>
+    <text x="244" y="418" fill="#64758A">#5DADEC</text>
+    <rect x="432" y="126" width="160" height="220" rx="8" fill="#74D3B4"/>
+    <text x="432" y="388" fill="#17324D">Mint</text>
+    <text x="432" y="418" fill="#64758A">#74D3B4</text>
+    <rect x="620" y="126" width="160" height="220" rx="8" fill="#F7C948"/>
+    <text x="620" y="388" fill="#17324D">Sun</text>
+    <text x="620" y="418" fill="#64758A">#F7C948</text>
+    <rect x="808" y="126" width="136" height="220" rx="8" fill="#FF8A8A"/>
+    <text x="808" y="388" fill="#17324D">Coral</text>
+    <text x="808" y="418" fill="#64758A">#FF8A8A</text>
+  </g>
+</svg>

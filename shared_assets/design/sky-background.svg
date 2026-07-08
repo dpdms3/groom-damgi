@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-labelledby="title desc">
+  <title id="title">구름담기 하늘 배경 일러스트</title>
+  <desc id="desc">밝은 하늘과 부드러운 구름이 있는 홈 화면 배경 에셋</desc>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#BFE8FF"/>
+      <stop offset=".55" stop-color="#E7F6FF"/>
+      <stop offset="1" stop-color="#F8FBF7"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="760" rx="44" fill="url(#sky)"/>
+  <circle cx="1000" cy="138" r="72" fill="#F7C948"/>
+  <g fill="#FFFFFF" opacity=".86">
+    <ellipse cx="248" cy="234" rx="118" ry="56"/>
+    <circle cx="180" cy="216" r="56"/>
+    <circle cx="264" cy="178" r="78"/>
+    <circle cx="360" cy="226" r="64"/>
+    <ellipse cx="902" cy="338" rx="150" ry="64"/>
+    <circle cx="810" cy="312" r="64"/>
+    <circle cx="920" cy="276" r="86"/>
+    <circle cx="1034" cy="332" r="70"/>
+    <ellipse cx="492" cy="594" rx="230" ry="82"/>
+    <circle cx="350" cy="560" r="82"/>
+    <circle cx="504" cy="510" r="112"/>
+    <circle cx="660" cy="574" r="92"/>
+  </g>
+  <g fill="none" stroke-linecap="round" opacity=".58">
+    <path d="M202 266c74 48 190 53 282 9" stroke="#74D3B4" stroke-width="24"/>
+    <path d="M784 372c80 45 196 44 296-2" stroke="#5DADEC" stroke-width="20"/>
+    <path d="M306 638c110 62 280 66 430 4" stroke="#F7C948" stroke-width="18"/>
+  </g>
+</svg>

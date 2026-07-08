@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844" role="img" aria-labelledby="title">
+  <title id="title">피드 화면 스코어 스크린샷 5</title>
+  <rect width="390" height="844" rx="36" fill="#F4F8FB"/>
+  <text x="28" y="78" fill="#17324D" font-family="Pretendard, Segoe UI, sans-serif" font-size="32" font-weight="900">오늘의 하늘</text>
+  <rect x="28" y="118" width="334" height="188" rx="24" fill="#BFE8FF"/>
+  <circle cx="298" cy="166" r="32" fill="#F7C948"/>
+  <ellipse cx="150" cy="222" rx="78" ry="32" fill="#FFFFFF" opacity=".9"/>
+  <text x="48" y="282" fill="#17324D" font-family="Pretendard, Segoe UI, sans-serif" font-size="16" font-weight="900">서울 · 오후 2:14</text>
+  <rect x="28" y="334" width="334" height="188" rx="24" fill="#DFF2FF"/>
+  <ellipse cx="214" cy="430" rx="92" ry="34" fill="#FFFFFF" opacity=".9"/>
+  <text x="48" y="498" fill="#17324D" font-family="Pretendard, Segoe UI, sans-serif" font-size="16" font-weight="900">부산 · 오후 3:02</text>
+  <rect x="28" y="550" width="334" height="188" rx="24" fill="#F7C948" opacity=".42"/>
+  <ellipse cx="180" cy="644" rx="106" ry="36" fill="#FFFFFF" opacity=".88"/>
+  <text x="48" y="714" fill="#17324D" font-family="Pretendard, Segoe UI, sans-serif" font-size="16" font-weight="900">제주 · 오후 5:40</text>
+</svg>

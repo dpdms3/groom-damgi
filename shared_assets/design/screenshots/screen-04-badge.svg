@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844" role="img" aria-labelledby="title">
+  <title id="title">뱃지 화면 스코어 스크린샷 4</title>
+  <rect width="390" height="844" rx="36" fill="#FFF7D9"/>
+  <text x="28" y="78" fill="#17324D" font-family="Pretendard, Segoe UI, sans-serif" font-size="32" font-weight="900">최근 뱃지</text>
+  <circle cx="195" cy="236" r="92" fill="#F7C948"/>
+  <circle cx="195" cy="236" r="66" fill="#FFFFFF"/>
+  <text x="151" y="248" fill="#17324D" font-family="Pretendard, Segoe UI, sans-serif" font-size="24" font-weight="900">골든아워</text>
+  <rect x="28" y="374" width="334" height="96" rx="24" fill="#FFFFFF"/>
+  <text x="56" y="430" fill="#17324D" font-family="Pretendard, Segoe UI, sans-serif" font-size="19" font-weight="900">7일 연속 하늘 담기</text>
+  <rect x="28" y="494" width="334" height="96" rx="24" fill="#FFFFFF"/>
+  <text x="56" y="550" fill="#17324D" font-family="Pretendard, Segoe UI, sans-serif" font-size="19" font-weight="900">노을빛 구름 첫 발견</text>
+  <rect x="28" y="614" width="334" height="96" rx="24" fill="#FFFFFF"/>
+  <text x="56" y="670" fill="#17324D" font-family="Pretendard, Segoe UI, sans-serif" font-size="19" font-weight="900">비온 뒤 맑음</text>
+</svg>

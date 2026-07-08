@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">구름담기 앱아이콘 후보 3</title>
+  <rect width="512" height="512" rx="112" fill="#F4F8FB"/>
+  <circle cx="118" cy="124" r="34" fill="#FF8A8A"/>
+  <circle cx="390" cy="126" r="42" fill="#F7C948"/>
+  <path d="M106 308c-39 0-68-26-68-59 0-31 25-55 58-58 16-35 50-57 90-57 52 0 94 36 103 83 31 4 55 29 55 60 0 34-29 61-68 61H106z" fill="#FFFFFF" stroke="#D8E9F7" stroke-width="8"/>
+  <path d="M247 352c-29 0-51-19-51-44 0-23 19-42 44-44 12-26 38-43 68-43 40 0 71 27 78 63 24 3 42 22 42 46 0 26-22 46-51 46H247z" fill="#DFF2FF"/>
+  <path d="M103 298c44 33 117 36 176 8" fill="none" stroke="#74D3B4" stroke-width="22" stroke-linecap="round"/>
+</svg>

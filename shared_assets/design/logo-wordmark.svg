@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="112" viewBox="0 0 420 112" role="img" aria-labelledby="title desc">
+  <title id="title">구름담기 로고 워드마크</title>
+  <desc id="desc">둥근 구름 심볼과 구름담기 텍스트 워드마크</desc>
+  <rect width="420" height="112" fill="none"/>
+  <g transform="translate(18 19)">
+    <path d="M21 56c-12 0-21-8-21-19 0-10 8-18 19-19 5-11 16-18 29-18 16 0 29 11 32 26 10 1 18 9 18 19 0 11-9 20-21 20H21z" fill="#FFFFFF"/>
+    <path d="M21 56c-12 0-21-8-21-19 0-10 8-18 19-19 5-11 16-18 29-18 16 0 29 11 32 26 10 1 18 9 18 19 0 11-9 20-21 20H21z" fill="#5DADEC" opacity=".18"/>
+    <circle cx="73" cy="15" r="10" fill="#F7C948"/>
+    <path d="M26 49c12 8 34 10 51 1" fill="none" stroke="#74D3B4" stroke-width="7" stroke-linecap="round"/>
+  </g>
+  <text x="136" y="69" fill="#17324D" font-family="Pretendard, Segoe UI, sans-serif" font-size="46" font-weight="900">구름담기</text>
+</svg>

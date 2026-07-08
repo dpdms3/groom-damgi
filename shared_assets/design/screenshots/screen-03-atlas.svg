@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="844" viewBox="0 0 390 844" role="img" aria-labelledby="title">
+  <title id="title">도감 화면 스코어 스크린샷 3</title>
+  <rect width="390" height="844" rx="36" fill="#F4F8FB"/>
+  <text x="28" y="78" fill="#17324D" font-family="Pretendard, Segoe UI, sans-serif" font-size="32" font-weight="900">구름 도감</text>
+  <rect x="28" y="114" width="334" height="112" rx="24" fill="#17324D"/>
+  <text x="52" y="162" fill="#FFFFFF" font-family="Pretendard, Segoe UI, sans-serif" font-size="22" font-weight="900">18 / 42 수집</text>
+  <rect x="52" y="188" width="286" height="10" rx="5" fill="#36516C"/>
+  <rect x="52" y="188" width="122" height="10" rx="5" fill="#74D3B4"/>
+  <g fill="#FFFFFF">
+    <rect x="28" y="258" width="152" height="152" rx="22"/>
+    <rect x="210" y="258" width="152" height="152" rx="22"/>
+    <rect x="28" y="438" width="152" height="152" rx="22"/>
+    <rect x="210" y="438" width="152" height="152" rx="22"/>
+  </g>
+  <g fill="#DFF2FF">
+    <ellipse cx="104" cy="334" rx="52" ry="22"/>
+    <ellipse cx="286" cy="334" rx="48" ry="20"/>
+    <ellipse cx="104" cy="514" rx="42" ry="18"/>
+    <ellipse cx="286" cy="514" rx="52" ry="22"/>
+  </g>
+  <g fill="#17324D" font-family="Pretendard, Segoe UI, sans-serif" font-size="16" font-weight="900">
+    <text x="56" y="390">솜구름</text>
+    <text x="238" y="390">층구름</text>
+    <text x="56" y="570">새털구름</text>
+    <text x="238" y="570">적운</text>
+  </g>
+</svg>

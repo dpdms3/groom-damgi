@@ -1,1 +1,14 @@
-tasks/sky-atlas-initial-plan.md
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+build/
+coverage/
+*.log
+
+*.iml
+.idea/
+.vscode/
+
+.DS_Store
+Thumbs.db
