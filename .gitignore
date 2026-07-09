@@ -6,6 +6,9 @@ build/
 coverage/
 *.log
 
+node_modules/
+dist/
+
 *.iml
 .idea/
 .vscode/
