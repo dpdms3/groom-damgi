@@ -4,6 +4,10 @@ import 'package:flutter/services.dart';
 import 'camera_preview_pane.dart';
 import 'theme/cloud_dex_theme.dart';
 import 'theme/cloud_dex_tokens.dart';
+import 'widgets/mobile_app_frame.dart';
+
+part 'widgets/main_bottom_nav.dart';
+part 'screens/badges/achievement_list_screen.dart';
 
 void main() {
   runApp(const GroomDamgiApp());
@@ -174,6 +178,9 @@ class GroomDamgiApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       title: '구름담기',
       theme: buildCloudTheme(),
+      builder: (context, child) {
+        return MobileAppFrame(child: child ?? const SizedBox.shrink());
+      },
       home: const SplashScreen(),
     );
   }
@@ -761,7 +768,7 @@ class _CloudDexScreenState extends State<CloudDexScreen> {
                               gridDelegate:
                                   const SliverGridDelegateWithMaxCrossAxisExtent(
                                 maxCrossAxisExtent: 136,
-                                mainAxisExtent: 136,
+                                mainAxisExtent: 148,
                                 mainAxisSpacing: 14,
                                 crossAxisSpacing: 12,
                               ),
@@ -1023,12 +1030,21 @@ class _CloudDexCard extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Expanded(
-                  child: CustomPaint(
-                    painter: _DexCloudPainter(
-                      type: data.drawingType,
-                      color: data.color,
-                    ),
-                    child: const SizedBox.expand(),
+                  child: Image.asset(
+                    data.imagePath,
+                    width: double.infinity,
+                    height: double.infinity,
+                    fit: BoxFit.cover,
+                    filterQuality: FilterQuality.high,
+                    errorBuilder: (context, error, stackTrace) {
+                      return CustomPaint(
+                        painter: _DexCloudPainter(
+                          type: data.drawingType,
+                          color: data.color,
+                        ),
+                        child: const SizedBox.expand(),
+                      );
+                    },
                   ),
                 ),
                 Padding(
@@ -1063,43 +1079,27 @@ class _CloudDexCard extends StatelessWidget {
                 ),
               ],
             )
-          : Padding(
-              padding: const EdgeInsets.all(12),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 40,
-                      height: 18,
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFD9D0D8),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                    ),
-                  ),
-                  const Spacer(),
-                  Text(
-                    '? ? ?',
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Expanded(
+                  child: _LockedDexImagePlaceholder(),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+                  child: Text(
+                    '미발견',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.bodyLarge?.copyWith(
                           color: CloudColors.textMuted,
-                          fontSize: 15,
+                          fontSize: 13,
                           fontWeight: FontWeight.w700,
-                          letterSpacing: 4,
-                        ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '미발견',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: CloudColors.textMuted,
-                          fontSize: 10,
                           letterSpacing: 0,
                         ),
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
     );
 
@@ -1120,6 +1120,41 @@ class _CloudDexCard extends StatelessWidget {
           );
         },
         child: card,
+      ),
+    );
+  }
+}
+
+class _LockedDexImagePlaceholder extends StatelessWidget {
+  const _LockedDexImagePlaceholder();
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Color(0xFFE9EDF2),
+            Color(0xFFF0EAF0),
+          ],
+        ),
+      ),
+      child: Center(
+        child: Container(
+          width: 34,
+          height: 34,
+          decoration: BoxDecoration(
+            color: Colors.white.withValues(alpha: 0.72),
+            shape: BoxShape.circle,
+          ),
+          child: Icon(
+            Icons.lock_rounded,
+            color: CloudColors.textMuted.withValues(alpha: 0.72),
+            size: 18,
+          ),
+        ),
       ),
     );
   }
@@ -1146,11 +1181,18 @@ class _CloudDexDetailScreen extends StatelessWidget {
                   child: Stack(
                     children: [
                       Positioned.fill(
-                        child: CustomPaint(
-                          painter: _CloudDexDetailHeroPainter(
-                            type: data.drawingType,
-                            color: data.color,
-                          ),
+                        child: Image.asset(
+                          data.imagePath,
+                          fit: BoxFit.cover,
+                          filterQuality: FilterQuality.high,
+                          errorBuilder: (context, error, stackTrace) {
+                            return CustomPaint(
+                              painter: _CloudDexDetailHeroPainter(
+                                type: data.drawingType,
+                                color: data.color,
+                              ),
+                            );
+                          },
                         ),
                       ),
                       SafeArea(
@@ -1610,16 +1652,12 @@ class _CapturedMomentPainter extends CustomPainter {
 }
 
 String _cloudCategoryLabel(_AtlasItemData data) {
-  if (data.subtitle.contains('희귀')) {
-    return '희귀 구름';
-  }
-  if (data.subtitle.contains('현상') || data.subtitle.contains('노을')) {
-    return '하늘 현상';
-  }
-  if (data.subtitle.contains('모양')) {
-    return '특별 구름';
-  }
-  return '기본 구름';
+  return switch (data.category) {
+    CloudDexCategory.basic => '기본 구름',
+    CloudDexCategory.rare => '희귀 구름',
+    CloudDexCategory.special => '특별 구름',
+    CloudDexCategory.phenomena => '하늘 현상',
+  };
 }
 
 String _cloudDescription(_AtlasItemData data) {
@@ -1784,116 +1822,6 @@ class _DexCloudPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _DexCloudPainter oldDelegate) {
     return oldDelegate.type != type || oldDelegate.color != color;
-  }
-}
-
-class _MainBottomNav extends StatelessWidget {
-  const _MainBottomNav({this.activeTab});
-
-  final _MainTab? activeTab;
-
-  @override
-  Widget build(BuildContext context) {
-    return SafeArea(
-      top: false,
-      child: Container(
-        height: 86,
-        padding: const EdgeInsets.fromLTRB(14, 4, 14, 8),
-        decoration: BoxDecoration(
-          color: CloudColors.background.withValues(alpha: 0.94),
-        ),
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 560),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                _MainNavItem(
-                  label: '도감',
-                  active: activeTab == _MainTab.dex,
-                  onTap: () => _openMainTab(context, _MainTab.dex),
-                ),
-                _MainNavItem(
-                  label: '피드',
-                  active: activeTab == _MainTab.feed,
-                  onTap: () => _openMainTab(context, _MainTab.feed),
-                ),
-                Container(
-                  decoration: const BoxDecoration(
-                    shape: BoxShape.circle,
-                    boxShadow: CloudShadow.accent,
-                  ),
-                  child: Material(
-                    color: CloudColors.accent,
-                    shape: const CircleBorder(),
-                    child: InkWell(
-                      customBorder: const CircleBorder(),
-                      onTap: () => _openCamera(context),
-                      child: const SizedBox(
-                        width: 56,
-                        height: 56,
-                        child: Icon(Icons.add_rounded,
-                            color: Colors.white, size: 34),
-                      ),
-                    ),
-                  ),
-                ),
-                _MainNavItem(
-                  label: '타임랩스',
-                  active: activeTab == _MainTab.timelapse,
-                  onTap: () => _openMainTab(context, _MainTab.timelapse),
-                ),
-                _MainNavItem(
-                  label: '나',
-                  active: activeTab == _MainTab.me,
-                  onTap: () => _openMainTab(context, _MainTab.me),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _MainNavItem extends StatelessWidget {
-  const _MainNavItem({
-    required this.label,
-    this.active = false,
-    this.onTap,
-  });
-
-  final String label;
-  final bool active;
-  final VoidCallback? onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: Colors.transparent,
-      borderRadius: BorderRadius.circular(14),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: onTap,
-        child: SizedBox(
-          width: 58,
-          height: 40,
-          child: Center(
-            child: Text(
-              label,
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: active ? CloudColors.accent : CloudColors.textMuted,
-                    fontSize: 11,
-                    fontWeight: active ? FontWeight.w700 : FontWeight.w400,
-                    letterSpacing: 0,
-                  ),
-            ),
-          ),
-        ),
-      ),
-    );
   }
 }
 
@@ -2500,26 +2428,18 @@ class _MyAchievementPreview extends StatelessWidget {
 
   final VoidCallback onViewAll;
 
-  static const _badges = [
-    _AchievementData(
-        '첫 분석', Icons.cloud_done_rounded, true, CloudColors.accent),
-    _AchievementData(
-        '무지개 포착', Icons.water_drop_rounded, true, CloudColors.accentDusk),
-    _AchievementData(
-        '7일 연속', Icons.local_fire_department_rounded, true, CloudColors.accent),
-    _AchievementData(
-        '특별한 모양', Icons.pets_rounded, false, CloudColors.textMuted),
-  ];
-
   @override
   Widget build(BuildContext context) {
+    final earnedBadges = AchievementListScreen._earnedAchievements;
+    final previewBadges = earnedBadges.take(4).toList(growable: false);
+
     return Column(
       children: [
         Row(
           children: [
             Expanded(
               child: Text(
-                '업적 · 3개 획득',
+                '업적 · ${earnedBadges.length}개 획득',
                 style: Theme.of(context).textTheme.bodyLarge?.copyWith(
                       color: CloudColors.textPrimary,
                       fontSize: 16,
@@ -2537,9 +2457,9 @@ class _MyAchievementPreview extends StatelessWidget {
         const SizedBox(height: 12),
         Row(
           children: [
-            for (var i = 0; i < _badges.length; i++) ...[
-              Expanded(child: _MyBadgePreviewTile(data: _badges[i])),
-              if (i != _badges.length - 1) const SizedBox(width: 10),
+            for (var i = 0; i < previewBadges.length; i++) ...[
+              Expanded(child: _MyBadgePreviewTile(data: previewBadges[i])),
+              if (i != previewBadges.length - 1) const SizedBox(width: 10),
             ],
           ],
         ),
@@ -2562,6 +2482,7 @@ class _MyBadgePreviewTile extends StatelessWidget {
         if (assetPath != null)
           _BadgeAssetIcon(
             assetPath: assetPath,
+            earned: data.earned,
             size: 58,
           )
         else
@@ -2951,240 +2872,6 @@ class _CalendarSkyData {
   final Color color;
   final _DexDrawingType drawingType;
   final String? photoDataUrl;
-}
-
-class AchievementListScreen extends StatelessWidget {
-  const AchievementListScreen({super.key});
-
-  static const _achievements = [
-    _AchievementData('첫 하늘', Icons.cloud_done_rounded, true, CloudColors.accent,
-        'first_sky'),
-    _AchievementData('일주일 개근', Icons.local_fire_department_rounded, true,
-        CloudColors.accent, 'week_streak'),
-    _AchievementData('한 달 개근', Icons.calendar_month_rounded, false,
-        CloudColors.accentDusk, 'month_streak'),
-    _AchievementData('100일의 하늘', Icons.star_rounded, false, HomeScreen._amber,
-        'hundred_days'),
-    _AchievementData(
-        '첫 수집', Icons.search_rounded, true, HomeScreen._blue, 'first_collect'),
-    _AchievementData('열 조각 하늘', Icons.grid_view_rounded, false,
-        HomeScreen._blue, 'ten_clouds'),
-    _AchievementData('기본 도감 완성', Icons.inventory_2_rounded, false,
-        HomeScreen._amber, 'basic_dex_complete'),
-    _AchievementData('희귀 도감 완성', Icons.verified_rounded, false,
-        HomeScreen._blue, 'rare_dex_complete'),
-    _AchievementData('특별한 도감 완성', Icons.check_circle_rounded, false,
-        CloudColors.accentDusk, 'special_dex_complete'),
-    _AchievementData('하늘 현상 도감 완성', Icons.task_alt_rounded, false,
-        HomeScreen._mint, 'phenomena_dex_complete'),
-    _AchievementData(
-        '도감 마스터', Icons.home_rounded, false, HomeScreen._amber, 'dex_master'),
-    _AchievementData('희귀 구름', Icons.auto_awesome_rounded, false,
-        HomeScreen._blue, 'rare_cloud'),
-    _AchievementData('닮은꼴 구름', Icons.pets_rounded, false,
-        CloudColors.accentDusk, 'lookalike_cloud'),
-    _AchievementData('무지개 순간', Icons.water_drop_rounded, true, HomeScreen._mint,
-        'rainbow_moment'),
-    _AchievementData(
-        '달과 구름', Icons.nightlight_round, false, HomeScreen._blue, 'moon_cloud'),
-    _AchievementData('첫 공감', Icons.favorite_rounded, false,
-        CloudColors.accentDusk, 'first_like'),
-    _AchievementData('사랑받은 하늘', Icons.favorite_rounded, false,
-        CloudColors.accentDusk, 'loved_sky'),
-    _AchievementData('오늘의 하늘', Icons.star_rounded, false, HomeScreen._amber,
-        'sky_of_the_day'),
-    _AchievementData(
-        '하늘 친구', Icons.group_rounded, false, HomeScreen._blue, 'sky_friend'),
-    _AchievementData('새벽을 담다', Icons.wb_twilight_rounded, false,
-        CloudColors.accent, 'dawn_captured'),
-    _AchievementData('노을을 담다', Icons.wb_sunny_rounded, false,
-        CloudColors.accentDusk, 'dusk_captured'),
-    _AchievementData('밤하늘을 담다', Icons.dark_mode_rounded, false,
-        HomeScreen._blue, 'night_captured'),
-    _AchievementData('하루 한 바퀴', Icons.wb_sunny_outlined, false,
-        HomeScreen._amber, 'full_day_cycle'),
-  ];
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: CloudColors.background,
-      body: CustomScrollView(
-        slivers: [
-          SliverToBoxAdapter(
-            child: Container(
-              padding: const EdgeInsets.fromLTRB(14, 18, 14, 20),
-              decoration:
-                  const BoxDecoration(gradient: CloudGradients.skyHeader),
-              child: SafeArea(
-                bottom: false,
-                child: Row(
-                  children: [
-                    _FeedBackButton(onTap: () => Navigator.of(context).pop()),
-                    const SizedBox(width: 12),
-                    Text(
-                      '업적 전체보기',
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                            color: CloudColors.textPrimary,
-                            fontSize: 24,
-                            letterSpacing: 0,
-                          ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(16, 18, 16, 26),
-            sliver: SliverGrid(
-              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                maxCrossAxisExtent: 170,
-                mainAxisExtent: 128,
-                mainAxisSpacing: 12,
-                crossAxisSpacing: 12,
-              ),
-              delegate: SliverChildBuilderDelegate(
-                (context, index) =>
-                    _AchievementGridTile(data: _achievements[index]),
-                childCount: _achievements.length,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _AchievementGridTile extends StatelessWidget {
-  const _AchievementGridTile({required this.data});
-
-  final _AchievementData data;
-
-  @override
-  Widget build(BuildContext context) {
-    final assetPath = _badgeAssetFor(data.icon, data.earned, data.assetName);
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: data.earned ? CloudColors.surfaceWarm : CloudColors.lockSurface,
-        borderRadius: BorderRadius.circular(18),
-        border:
-            Border.all(color: CloudColors.lockBorder.withValues(alpha: 0.5)),
-      ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          if (assetPath != null)
-            _BadgeAssetIcon(
-              assetPath: assetPath,
-              size: 48,
-            )
-          else
-            Icon(
-              data.earned ? data.icon : Icons.lock_rounded,
-              color: data.earned ? data.color : CloudColors.textMuted,
-              size: 30,
-            ),
-          const SizedBox(height: 12),
-          Text(
-            data.title,
-            textAlign: TextAlign.center,
-            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: CloudColors.textPrimary,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 0,
-                ),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            data.earned ? '획득' : '미획득',
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: CloudColors.textSecondary,
-                  fontSize: 10,
-                  letterSpacing: 0,
-                ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _AchievementData {
-  const _AchievementData(this.title, this.icon, this.earned, this.color,
-      [this.assetName]);
-
-  final String title;
-  final IconData icon;
-  final bool earned;
-  final Color color;
-  final String? assetName;
-}
-
-class _BadgeAssetIcon extends StatelessWidget {
-  const _BadgeAssetIcon({
-    required this.assetPath,
-    required this.size,
-  });
-
-  final String assetPath;
-  final double size;
-
-  @override
-  Widget build(BuildContext context) {
-    return Image.asset(
-      assetPath,
-      width: size,
-      height: size,
-      fit: BoxFit.contain,
-      filterQuality: FilterQuality.high,
-    );
-  }
-}
-
-String? _badgeAssetFor(IconData icon, bool earned, [String? assetName]) {
-  final fileName = assetName ?? _badgeAssetFileNameFor(icon);
-  if (fileName == null) {
-    return null;
-  }
-  if (earned) {
-    return 'assets/badges/color/$fileName.png';
-  }
-  return 'assets/badges/locked/${fileName}_locked.png';
-}
-
-String? _badgeAssetFileNameFor(IconData icon) {
-  if (icon == Icons.cloud_done_rounded) {
-    return 'first_sky';
-  }
-  if (icon == Icons.water_drop_rounded) {
-    return 'rainbow_moment';
-  }
-  if (icon == Icons.local_fire_department_rounded) {
-    return 'week_streak';
-  }
-  if (icon == Icons.pets_rounded) {
-    return 'lookalike_cloud';
-  }
-  if (icon == Icons.eco_rounded) {
-    return 'full_day_cycle';
-  }
-  if (icon == Icons.map_rounded) {
-    return 'first_collect';
-  }
-  if (icon == Icons.auto_awesome_rounded) {
-    return 'rare_cloud';
-  }
-  if (icon == Icons.favorite_rounded) {
-    return 'loved_sky';
-  }
-  if (icon == Icons.collections_bookmark_rounded) {
-    return 'basic_dex_complete';
-  }
-  return null;
 }
 
 class HomeScreen extends StatelessWidget {
@@ -3862,58 +3549,53 @@ class _CollectionProgressState extends State<_CollectionProgress> {
       count: '5 / 8',
       items: [
         _AtlasItemData(
-          name: '뭉게구름',
-          subtitle: '적운 · Cumulus',
+          cloudType: CloudType.cumulus,
           icon: Icons.cloud_rounded,
           color: HomeScreen._blue,
           drawingType: _DexDrawingType.cumulus,
           collected: true,
         ),
         _AtlasItemData(
-          name: '미수집',
+          cloudType: CloudType.stratus,
           icon: Icons.cloud_queue_rounded,
           color: HomeScreen._locked,
           collected: false,
         ),
         _AtlasItemData(
-          name: '새털구름',
-          subtitle: '권운 · Cirrus',
+          cloudType: CloudType.cirrus,
           icon: Icons.air_rounded,
           color: HomeScreen._blue,
           drawingType: _DexDrawingType.cirrus,
           collected: true,
         ),
         _AtlasItemData(
-          name: '비늘구름',
-          subtitle: '권적운 · Cirrocumulus',
+          cloudType: CloudType.cirrocumulus,
           icon: Icons.blur_on_rounded,
           color: HomeScreen._blue,
           drawingType: _DexDrawingType.cirrocumulus,
           collected: true,
         ),
         _AtlasItemData(
-          name: '양떼구름',
-          subtitle: '고적운 · Altocumulus',
+          cloudType: CloudType.altocumulus,
           icon: Icons.grain_rounded,
           color: HomeScreen._rose,
           drawingType: _DexDrawingType.altocumulus,
           collected: true,
         ),
         _AtlasItemData(
-          name: '미수집',
+          cloudType: CloudType.nimbostratus,
           icon: Icons.cloud_queue_rounded,
           color: HomeScreen._locked,
           collected: false,
         ),
         _AtlasItemData(
-          name: '미수집',
+          cloudType: CloudType.cumulonimbus,
           icon: Icons.cloud_queue_rounded,
           color: HomeScreen._locked,
           collected: false,
         ),
         _AtlasItemData(
-          name: '두루마리구름',
-          subtitle: '층적운 · Stratocumulus',
+          cloudType: CloudType.stratocumulus,
           icon: Icons.density_medium_rounded,
           color: HomeScreen._blue,
           drawingType: _DexDrawingType.stratocumulus,
@@ -3924,94 +3606,146 @@ class _CollectionProgressState extends State<_CollectionProgress> {
     _AtlasSectionData(
       chipLabel: '희귀',
       title: '희귀 구름 도감',
-      count: '1 / 8',
+      count: '1 / 5',
       items: [
         _AtlasItemData(
-          name: '무지개구름',
-          subtitle: '희귀 · Iridescent',
+          cloudType: CloudType.kelvinHelmholtz,
           icon: Icons.auto_awesome_rounded,
           color: HomeScreen._rose,
           drawingType: _DexDrawingType.cirrus,
           collected: true,
         ),
         _AtlasItemData(
-            name: '미수집',
-            icon: Icons.cloud_queue_rounded,
-            color: HomeScreen._locked,
-            collected: false),
+          cloudType: CloudType.shell,
+          icon: Icons.cloud_queue_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
         _AtlasItemData(
-            name: '미수집',
-            icon: Icons.cloud_queue_rounded,
-            color: HomeScreen._locked,
-            collected: false),
+          cloudType: CloudType.pouch,
+          icon: Icons.cloud_queue_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
         _AtlasItemData(
-            name: '미수집',
-            icon: Icons.cloud_queue_rounded,
-            color: HomeScreen._locked,
-            collected: false),
+          cloudType: CloudType.nightGlow,
+          icon: Icons.cloud_queue_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
+        _AtlasItemData(
+          cloudType: CloudType.longBand,
+          icon: Icons.cloud_queue_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
       ],
     ),
     _AtlasSectionData(
       chipLabel: '특별',
       title: '특별한 구름 도감',
-      count: '0 / 7',
+      count: '0 / 6',
       items: [
         _AtlasItemData(
-            name: '미수집',
-            icon: Icons.pets_rounded,
-            color: HomeScreen._locked,
-            collected: false),
+          cloudType: CloudType.cat,
+          icon: Icons.pets_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
         _AtlasItemData(
-            name: '미수집',
-            icon: Icons.star_rounded,
-            color: HomeScreen._locked,
-            collected: false),
+          cloudType: CloudType.puppy,
+          icon: Icons.star_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
         _AtlasItemData(
-            name: '미수집',
-            icon: Icons.favorite_rounded,
-            color: HomeScreen._locked,
-            collected: false),
+          cloudType: CloudType.rabbit,
+          icon: Icons.favorite_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
         _AtlasItemData(
-            name: '미수집',
-            icon: Icons.extension_rounded,
-            color: HomeScreen._locked,
-            collected: false),
+          cloudType: CloudType.heart,
+          icon: Icons.extension_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
+        _AtlasItemData(
+          cloudType: CloudType.dino,
+          icon: Icons.park_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
+        _AtlasItemData(
+          cloudType: CloudType.bear,
+          icon: Icons.back_hand_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
       ],
     ),
     _AtlasSectionData(
       chipLabel: '하늘 현상',
       title: '하늘 현상 도감',
-      count: '3 / 8',
+      count: '3 / 9',
       items: [
         _AtlasItemData(
-          name: '핑크 노을',
-          subtitle: '노을 · Sunset',
+          cloudType: CloudType.sunset,
           icon: Icons.wb_twilight_rounded,
           color: HomeScreen._rose,
           drawingType: _DexDrawingType.cirrus,
           collected: true,
         ),
         _AtlasItemData(
-          name: '안개',
-          subtitle: '현상 · Fog',
+          cloudType: CloudType.fog,
           icon: Icons.blur_on_rounded,
           color: HomeScreen._mint,
           drawingType: _DexDrawingType.stratocumulus,
           collected: true,
         ),
         _AtlasItemData(
-          name: '눈구름',
-          subtitle: '현상 · Snow cloud',
+          cloudType: CloudType.snow,
           icon: Icons.ac_unit_rounded,
           color: HomeScreen._blue,
           drawingType: _DexDrawingType.altocumulus,
           collected: true,
         ),
         _AtlasItemData(
-            name: '미수집',
-            icon: Icons.thunderstorm_rounded,
-            color: HomeScreen._locked,
-            collected: false),
+          cloudType: CloudType.sunrise,
+          icon: Icons.wb_sunny_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
+        _AtlasItemData(
+          cloudType: CloudType.moonCloud,
+          icon: Icons.nightlight_round,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
+        _AtlasItemData(
+          cloudType: CloudType.starryNight,
+          icon: Icons.auto_awesome_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
+        _AtlasItemData(
+          cloudType: CloudType.rainbow,
+          icon: Icons.water_drop_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
+        _AtlasItemData(
+          cloudType: CloudType.lightning,
+          icon: Icons.thunderstorm_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
+        _AtlasItemData(
+          cloudType: CloudType.moonHalo,
+          icon: Icons.brightness_2_rounded,
+          color: HomeScreen._locked,
+          collected: false,
+        ),
       ],
     ),
   ];
@@ -4070,12 +3804,10 @@ List<_AtlasSectionData> _buildAtlasSections(_AppState state) {
         _AtlasSectionData(
           chipLabel: section.chipLabel,
           title: section.title,
-          count: state.specialCloudCollected ? '1 / 7' : section.count,
+          count: state.specialCloudCollected ? '1 / 6' : section.count,
           items: [
             _AtlasItemData(
-              name: state.specialCloudCollected ? '특별한 모양' : '미수집',
-              subtitle:
-                  state.specialCloudCollected ? '모양 · Shape cloud' : '미발견',
+              cloudType: CloudType.cat,
               icon: Icons.pets_rounded,
               color: state.specialCloudCollected
                   ? HomeScreen._amber
@@ -4168,6 +3900,229 @@ class _AtlasSectionData {
   final List<_AtlasItemData> items;
 }
 
+enum CloudType {
+  cumulus,
+  stratus,
+  cirrus,
+  cirrocumulus,
+  altocumulus,
+  nimbostratus,
+  cumulonimbus,
+  stratocumulus,
+  kelvinHelmholtz,
+  shell,
+  pouch,
+  nightGlow,
+  longBand,
+  cat,
+  puppy,
+  rabbit,
+  heart,
+  dino,
+  bear,
+  sunset,
+  sunrise,
+  moonCloud,
+  starryNight,
+  rainbow,
+  snow,
+  lightning,
+  fog,
+  moonHalo,
+}
+
+enum CloudDexCategory {
+  basic,
+  rare,
+  special,
+  phenomena,
+}
+
+class CloudDexInfo {
+  const CloudDexInfo({
+    required this.koreanName,
+    required this.category,
+    required this.imagePath,
+    required this.label,
+  });
+
+  final String koreanName;
+  final CloudDexCategory category;
+  final String imagePath;
+  final String label;
+}
+
+const Map<CloudType, CloudDexInfo> cloudDexInfoByType = {
+  CloudType.cumulus: CloudDexInfo(
+    koreanName: '뭉게구름',
+    category: CloudDexCategory.basic,
+    imagePath: 'assets/dex/basic/cumulus.png',
+    label: '적운 · Cumulus',
+  ),
+  CloudType.stratus: CloudDexInfo(
+    koreanName: '이불구름',
+    category: CloudDexCategory.basic,
+    imagePath: 'assets/dex/basic/stratus.png',
+    label: '층운 · Stratus',
+  ),
+  CloudType.cirrus: CloudDexInfo(
+    koreanName: '새털구름',
+    category: CloudDexCategory.basic,
+    imagePath: 'assets/dex/basic/cirrus.png',
+    label: '권운 · Cirrus',
+  ),
+  CloudType.cirrocumulus: CloudDexInfo(
+    koreanName: '비늘구름',
+    category: CloudDexCategory.basic,
+    imagePath: 'assets/dex/basic/cirrocumulus.png',
+    label: '권적운 · Cirrocumulus',
+  ),
+  CloudType.altocumulus: CloudDexInfo(
+    koreanName: '양떼구름',
+    category: CloudDexCategory.basic,
+    imagePath: 'assets/dex/basic/altocumulus.png',
+    label: '고적운 · Altocumulus',
+  ),
+  CloudType.nimbostratus: CloudDexInfo(
+    koreanName: '비구름',
+    category: CloudDexCategory.basic,
+    imagePath: 'assets/dex/basic/nimbostratus.png',
+    label: '난층운 · Nimbostratus',
+  ),
+  CloudType.cumulonimbus: CloudDexInfo(
+    koreanName: '소나기구름',
+    category: CloudDexCategory.basic,
+    imagePath: 'assets/dex/basic/cumulonimbus.png',
+    label: '적란운 · Cumulonimbus',
+  ),
+  CloudType.stratocumulus: CloudDexInfo(
+    koreanName: '두루마리구름',
+    category: CloudDexCategory.basic,
+    imagePath: 'assets/dex/basic/stratocumulus.png',
+    label: '층적운 · Stratocumulus',
+  ),
+  CloudType.kelvinHelmholtz: CloudDexInfo(
+    koreanName: '파도구름',
+    category: CloudDexCategory.rare,
+    imagePath: 'assets/dex/rare/kelvin_helmholtz.png',
+    label: '희귀 · Kelvin-Helmholtz',
+  ),
+  CloudType.shell: CloudDexInfo(
+    koreanName: '조개구름',
+    category: CloudDexCategory.rare,
+    imagePath: 'assets/dex/rare/shell.png',
+    label: '희귀 · Shell cloud',
+  ),
+  CloudType.pouch: CloudDexInfo(
+    koreanName: '주머니구름',
+    category: CloudDexCategory.rare,
+    imagePath: 'assets/dex/rare/pouch.png',
+    label: '희귀 · Pouch cloud',
+  ),
+  CloudType.nightGlow: CloudDexInfo(
+    koreanName: '밤빛구름',
+    category: CloudDexCategory.rare,
+    imagePath: 'assets/dex/rare/night_glow.png',
+    label: '희귀 · Night glow',
+  ),
+  CloudType.longBand: CloudDexInfo(
+    koreanName: '긴띠구름',
+    category: CloudDexCategory.rare,
+    imagePath: 'assets/dex/rare/long_band.png',
+    label: '희귀 · Long band',
+  ),
+  CloudType.cat: CloudDexInfo(
+    koreanName: '고양이구름',
+    category: CloudDexCategory.special,
+    imagePath: 'assets/dex/special/cat.png',
+    label: '모양 · Cat cloud',
+  ),
+  CloudType.puppy: CloudDexInfo(
+    koreanName: '강아지구름',
+    category: CloudDexCategory.special,
+    imagePath: 'assets/dex/special/puppy.png',
+    label: '모양 · Puppy cloud',
+  ),
+  CloudType.rabbit: CloudDexInfo(
+    koreanName: '토끼구름',
+    category: CloudDexCategory.special,
+    imagePath: 'assets/dex/special/rabbit.png',
+    label: '모양 · Rabbit cloud',
+  ),
+  CloudType.heart: CloudDexInfo(
+    koreanName: '하트구름',
+    category: CloudDexCategory.special,
+    imagePath: 'assets/dex/special/heart.png',
+    label: '모양 · Heart cloud',
+  ),
+  CloudType.dino: CloudDexInfo(
+    koreanName: '공룡구름',
+    category: CloudDexCategory.special,
+    imagePath: 'assets/dex/special/dino.png',
+    label: '모양 · Dino cloud',
+  ),
+  CloudType.bear: CloudDexInfo(
+    koreanName: '곰돌이구름',
+    category: CloudDexCategory.special,
+    imagePath: 'assets/dex/special/bear.png',
+    label: '모양 · Bear cloud',
+  ),
+  CloudType.sunset: CloudDexInfo(
+    koreanName: '노을하늘',
+    category: CloudDexCategory.phenomena,
+    imagePath: 'assets/dex/phenomena/sunset.png',
+    label: '현상 · Sunset',
+  ),
+  CloudType.sunrise: CloudDexInfo(
+    koreanName: '일출하늘',
+    category: CloudDexCategory.phenomena,
+    imagePath: 'assets/dex/phenomena/sunrise.png',
+    label: '현상 · Sunrise',
+  ),
+  CloudType.moonCloud: CloudDexInfo(
+    koreanName: '달구름',
+    category: CloudDexCategory.phenomena,
+    imagePath: 'assets/dex/phenomena/moon_cloud.png',
+    label: '현상 · Moon cloud',
+  ),
+  CloudType.starryNight: CloudDexInfo(
+    koreanName: '별밤',
+    category: CloudDexCategory.phenomena,
+    imagePath: 'assets/dex/phenomena/starry_night.png',
+    label: '현상 · Starry night',
+  ),
+  CloudType.rainbow: CloudDexInfo(
+    koreanName: '무지개',
+    category: CloudDexCategory.phenomena,
+    imagePath: 'assets/dex/phenomena/rainbow.png',
+    label: '현상 · Rainbow',
+  ),
+  CloudType.snow: CloudDexInfo(
+    koreanName: '눈구름',
+    category: CloudDexCategory.phenomena,
+    imagePath: 'assets/dex/phenomena/snow.png',
+    label: '현상 · Snow cloud',
+  ),
+  CloudType.lightning: CloudDexInfo(
+    koreanName: '번개하늘',
+    category: CloudDexCategory.phenomena,
+    imagePath: 'assets/dex/phenomena/lightning.png',
+    label: '현상 · Lightning',
+  ),
+  CloudType.fog: CloudDexInfo(
+    koreanName: '안개',
+    category: CloudDexCategory.phenomena,
+    imagePath: 'assets/dex/phenomena/fog.png',
+    label: '현상 · Fog',
+  ),
+  CloudType.moonHalo: CloudDexInfo(
+    koreanName: '달무리',
+    category: CloudDexCategory.phenomena,
+    imagePath: 'assets/dex/phenomena/moon_halo.png',
+    label: '현상 · Moon halo',
+  ),
+};
+
 enum _DexDrawingType {
   cumulus,
   cirrus,
@@ -4230,20 +4185,28 @@ class _AtlasSection extends StatelessWidget {
 
 class _AtlasItemData {
   const _AtlasItemData({
-    required this.name,
+    required this.cloudType,
     required this.icon,
     required this.color,
     required this.collected,
-    this.subtitle = '미발견',
     this.drawingType = _DexDrawingType.cumulus,
   });
 
-  final String name;
-  final String subtitle;
+  final CloudType cloudType;
   final IconData icon;
   final Color color;
   final bool collected;
   final _DexDrawingType drawingType;
+
+  CloudDexInfo get info => cloudDexInfoByType[cloudType]!;
+
+  String get name => collected ? info.koreanName : '미수집';
+
+  String get subtitle => collected ? info.label : '미발견';
+
+  String get imagePath => info.imagePath;
+
+  CloudDexCategory get category => info.category;
 }
 
 class _AtlasItemTile extends StatelessWidget {
@@ -4256,8 +4219,6 @@ class _AtlasItemTile extends StatelessWidget {
     final backgroundColor = data.collected
         ? data.color.withValues(alpha: 0.13)
         : const Color(0xFFE8ECF1);
-    final iconColor = data.collected ? data.color : HomeScreen._locked;
-
     return Container(
       height: 92,
       padding: const EdgeInsets.all(8),
@@ -4273,10 +4234,22 @@ class _AtlasItemTile extends StatelessWidget {
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(data.collected ? data.icon : Icons.lock_rounded,
-              color: iconColor, size: 28),
+          Expanded(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(12),
+              child: data.collected
+                  ? Image.asset(
+                      data.imagePath,
+                      width: double.infinity,
+                      height: double.infinity,
+                      fit: BoxFit.cover,
+                      filterQuality: FilterQuality.high,
+                    )
+                  : const _LockedDexImagePlaceholder(),
+            ),
+          ),
           if (data.collected) ...[
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
             Text(
               data.name,
               maxLines: 1,
@@ -4672,24 +4645,29 @@ class _FeedMapButton extends StatelessWidget {
             ),
           );
         },
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+        child: SizedBox(
+          width: 92,
+          height: 34,
           child: Row(
-            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              const Icon(
-                Icons.map_rounded,
-                color: CloudColors.accent,
-                size: 17,
+              Image.asset(
+                'assets/icons/skymap_active.png',
+                width: 13,
+                height: 13,
+                fit: BoxFit.contain,
+                filterQuality: FilterQuality.high,
               ),
               const SizedBox(width: 5),
               Text(
                 '하늘 지도',
+                textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: CloudColors.textSecondary,
                       fontSize: 11,
                       fontWeight: FontWeight.w700,
                       letterSpacing: 0,
+                      height: 1,
                     ),
               ),
             ],
@@ -5619,6 +5597,7 @@ class _BadgeTile extends StatelessWidget {
           if (assetPath != null)
             _BadgeAssetIcon(
               assetPath: assetPath,
+              earned: earned,
               size: 48,
             )
           else

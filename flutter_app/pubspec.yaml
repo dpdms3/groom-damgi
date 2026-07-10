@@ -23,4 +23,10 @@ flutter:
     - assets/brand/cloudmark_wordmark.png
     - assets/badges/color/
     - assets/badges/locked/
+    - assets/dex/basic/
+    - assets/dex/rare/
+    - assets/dex/special/
+    - assets/dex/phenomena/
+    - assets/icons/
+    - assets/tabbar/
     - assets/home_bg/cloudmark_bg_dawn.png
