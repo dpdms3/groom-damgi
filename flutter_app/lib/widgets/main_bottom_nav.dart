@@ -11,7 +11,8 @@ class _MainBottomNav extends StatelessWidget {
       top: false,
       child: Container(
         height: 86,
-        padding: const EdgeInsets.fromLTRB(14, 4, 14, 8),
+        padding: const EdgeInsets.fromLTRB(
+            CloudLayout.screenPadding, 4, CloudLayout.screenPadding, 8),
         decoration: BoxDecoration(
           color: CloudColors.background.withValues(alpha: 0.96),
           border: Border(

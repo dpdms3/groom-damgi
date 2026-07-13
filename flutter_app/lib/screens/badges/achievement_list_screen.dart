@@ -3,106 +3,70 @@ part of '../../main.dart';
 class AchievementListScreen extends StatelessWidget {
   const AchievementListScreen({super.key});
 
-  static const _achievements = [
-    _AchievementData('첫 하늘', Icons.cloud_done_rounded, true, CloudColors.accent,
-        'first_sky'),
-    _AchievementData('일주일 개근', Icons.local_fire_department_rounded, true,
-        CloudColors.accent, 'week_streak'),
-    _AchievementData('한 달 개근', Icons.calendar_month_rounded, false,
-        CloudColors.accentDusk, 'month_streak'),
-    _AchievementData('100일의 하늘', Icons.star_rounded, false, HomeScreen._amber,
-        'hundred_days'),
-    _AchievementData(
-        '첫 수집', Icons.search_rounded, true, HomeScreen._blue, 'first_collect'),
-    _AchievementData('열 조각 하늘', Icons.grid_view_rounded, false,
-        HomeScreen._blue, 'ten_clouds'),
-    _AchievementData('기본 도감 완성', Icons.inventory_2_rounded, false,
-        HomeScreen._amber, 'basic_dex_complete'),
-    _AchievementData('희귀 도감 완성', Icons.verified_rounded, false,
-        HomeScreen._blue, 'rare_dex_complete'),
-    _AchievementData('특별한 도감 완성', Icons.check_circle_rounded, false,
-        CloudColors.accentDusk, 'special_dex_complete'),
-    _AchievementData('하늘 현상 도감 완성', Icons.task_alt_rounded, false,
-        HomeScreen._mint, 'phenomena_dex_complete'),
-    _AchievementData(
-        '도감 마스터', Icons.home_rounded, false, HomeScreen._amber, 'dex_master'),
-    _AchievementData('희귀 구름', Icons.auto_awesome_rounded, false,
-        HomeScreen._blue, 'rare_cloud'),
-    _AchievementData('닮은꼴 구름', Icons.pets_rounded, false,
-        CloudColors.accentDusk, 'lookalike_cloud'),
-    _AchievementData('무지개 순간', Icons.water_drop_rounded, true, HomeScreen._mint,
-        'rainbow_moment'),
-    _AchievementData(
-        '달과 구름', Icons.nightlight_round, false, HomeScreen._blue, 'moon_cloud'),
-    _AchievementData('첫 공감', Icons.favorite_rounded, false,
-        CloudColors.accentDusk, 'first_like'),
-    _AchievementData('사랑받은 하늘', Icons.favorite_rounded, false,
-        CloudColors.accentDusk, 'loved_sky'),
-    _AchievementData('오늘의 하늘', Icons.star_rounded, false, HomeScreen._amber,
-        'sky_of_the_day'),
-    _AchievementData(
-        '하늘 친구', Icons.group_rounded, false, HomeScreen._blue, 'sky_friend'),
-    _AchievementData('새벽을 담다', Icons.wb_twilight_rounded, false,
-        CloudColors.accent, 'dawn_captured'),
-    _AchievementData('노을을 담다', Icons.wb_sunny_rounded, false,
-        CloudColors.accentDusk, 'dusk_captured'),
-    _AchievementData('밤하늘을 담다', Icons.dark_mode_rounded, false,
-        HomeScreen._blue, 'night_captured'),
-    _AchievementData('하루 한 바퀴', Icons.wb_sunny_outlined, false,
-        HomeScreen._amber, 'full_day_cycle'),
-  ];
-
-  static List<_AchievementData> get _earnedAchievements {
-    return _achievements.where((achievement) => achievement.earned).toList();
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: CloudColors.background,
-      body: CustomScrollView(
-        slivers: [
-          SliverToBoxAdapter(
-            child: Container(
-              padding: const EdgeInsets.fromLTRB(14, 18, 14, 20),
-              decoration:
-                  const BoxDecoration(gradient: CloudGradients.skyHeader),
-              child: SafeArea(
-                bottom: false,
-                child: Row(
-                  children: [
-                    _FeedBackButton(onTap: () => Navigator.of(context).pop()),
-                    const SizedBox(width: 12),
-                    Text(
-                      '업적 전체보기',
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                            color: CloudColors.textPrimary,
-                            fontSize: 24,
-                            letterSpacing: 0,
-                          ),
+      body: ValueListenableBuilder<app_data.AppState>(
+        valueListenable: _appState,
+        builder: (context, appState, _) {
+          final achievements = _buildAchievementData(appState);
+
+          return CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(
+                      CloudLayout.screenPadding,
+                      CloudLayout.headerTopPadding,
+                      CloudLayout.screenPadding,
+                      20),
+                  decoration:
+                      const BoxDecoration(gradient: CloudGradients.skyHeader),
+                  child: SafeArea(
+                    bottom: false,
+                    child: Row(
+                      children: [
+                        _FeedBackButton(
+                            onTap: () => Navigator.of(context).pop()),
+                        const SizedBox(width: 12),
+                        Text(
+                          '업적 전체보기',
+                          style:
+                              Theme.of(context).textTheme.titleLarge?.copyWith(
+                                    color: CloudColors.textPrimary,
+                                    fontSize: 24,
+                                    letterSpacing: 0,
+                                  ),
+                        ),
+                      ],
                     ),
-                  ],
+                  ),
                 ),
               ),
-            ),
-          ),
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(16, 18, 16, 26),
-            sliver: SliverGrid(
-              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                maxCrossAxisExtent: 170,
-                mainAxisExtent: 146,
-                mainAxisSpacing: 12,
-                crossAxisSpacing: 12,
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(
+                    CloudLayout.screenPadding,
+                    CloudLayout.headerTopPadding,
+                    CloudLayout.screenPadding,
+                    26),
+                sliver: SliverGrid(
+                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                    maxCrossAxisExtent: 170,
+                    mainAxisExtent: 146,
+                    mainAxisSpacing: 12,
+                    crossAxisSpacing: 12,
+                  ),
+                  delegate: SliverChildBuilderDelegate(
+                    (context, index) =>
+                        _AchievementGridTile(data: achievements[index]),
+                    childCount: achievements.length,
+                  ),
+                ),
               ),
-              delegate: SliverChildBuilderDelegate(
-                (context, index) =>
-                    _AchievementGridTile(data: _achievements[index]),
-                childCount: _achievements.length,
-              ),
-            ),
-          ),
-        ],
+            ],
+          );
+        },
       ),
     );
   }
@@ -120,9 +84,10 @@ class _AchievementGridTile extends StatelessWidget {
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: data.earned ? CloudColors.surfaceWarm : CloudColors.lockSurface,
-        borderRadius: BorderRadius.circular(18),
+        borderRadius: BorderRadius.circular(CloudRadius.card),
         border:
             Border.all(color: CloudColors.lockBorder.withValues(alpha: 0.5)),
+        boxShadow: data.earned ? CloudShadow.card : null,
       ),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
@@ -176,6 +141,68 @@ class _AchievementData {
   final bool earned;
   final Color color;
   final String? assetName;
+}
+
+List<_AchievementData> _buildAchievementData(app_data.AppState state) {
+  return [
+    for (final badge in app_data.badgeCatalog)
+      _AchievementData(
+        badge.title,
+        _achievementIconFor(badge.iconKey),
+        state.badgeProgress[badge.id]?.earned ?? false,
+        _achievementColorFor(badge.id),
+        badge.assetName,
+      ),
+  ];
+}
+
+IconData _achievementIconFor(String iconKey) {
+  return switch (iconKey) {
+    'cloud_done' => Icons.cloud_done_rounded,
+    'local_fire_department' => Icons.local_fire_department_rounded,
+    'calendar_month' => Icons.calendar_month_rounded,
+    'search' => Icons.search_rounded,
+    'grid_view' => Icons.grid_view_rounded,
+    'inventory' => Icons.inventory_2_rounded,
+    'verified' => Icons.verified_rounded,
+    'check_circle' => Icons.check_circle_rounded,
+    'task_alt' => Icons.task_alt_rounded,
+    'home' => Icons.home_rounded,
+    'auto_awesome' => Icons.auto_awesome_rounded,
+    'pets' => Icons.pets_rounded,
+    'water_drop' => Icons.water_drop_rounded,
+    'nightlight' => Icons.nightlight_round,
+    'favorite' => Icons.favorite_rounded,
+    'group' => Icons.group_rounded,
+    'wb_twilight' => Icons.wb_twilight_rounded,
+    'wb_sunny' => Icons.wb_sunny_rounded,
+    'dark_mode' => Icons.dark_mode_rounded,
+    'wb_sunny_outlined' => Icons.wb_sunny_outlined,
+    _ => Icons.star_rounded,
+  };
+}
+
+Color _achievementColorFor(String badgeId) {
+  return switch (badgeId) {
+    'first_sky' || 'week_streak' || 'dawn_captured' => CloudColors.accent,
+    'month_streak' ||
+    'special_dex_complete' ||
+    'lookalike_cloud' ||
+    'first_like' ||
+    'loved_sky' ||
+    'dusk_captured' =>
+      CloudColors.accentDusk,
+    'first_collect' ||
+    'ten_clouds' ||
+    'rare_dex_complete' ||
+    'rare_cloud' ||
+    'moon_cloud' ||
+    'sky_friend' ||
+    'night_captured' =>
+      HomeScreen._blue,
+    'phenomena_dex_complete' || 'rainbow_moment' => HomeScreen._mint,
+    _ => HomeScreen._amber,
+  };
 }
 
 class _FallbackAchievementIcon extends StatelessWidget {

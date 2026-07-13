@@ -76,6 +76,17 @@ class CloudSpace {
   static const double section = 26; // 섹션 간격
 }
 
+/// 화면 레이아웃 기준 ---------------------------------------------------------
+class CloudLayout {
+  static const double maxContentWidth = 560;
+  static const double detailContentWidth = 520;
+  static const double screenPadding = 20;
+  static const double headerTopPadding = 18;
+  static const double pageTopGap = 16;
+  static const double sectionGap = 16;
+  static const double bottomNavClearance = 116;
+}
+
 /// 모서리 radius -------------------------------------------------------------
 class CloudRadius {
   static const double tile = 8; // 달력/작은 타일
