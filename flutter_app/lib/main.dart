@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import 'camera_preview_pane.dart';
 import 'data/app_data.dart' as app_data;
+import 'services/services.dart';
 import 'storage/local_app_storage.dart';
 import 'theme/cloud_dex_theme.dart';
 import 'theme/cloud_dex_tokens.dart';
@@ -18,6 +19,7 @@ Future<void> main() async {
 }
 
 const _appStorage = LocalAppStorage();
+const CloudAnalysisService _cloudAnalysisService = MockCloudAnalysisService();
 
 final ValueNotifier<app_data.AppState> _appState =
     ValueNotifier<app_data.AppState>(
@@ -88,6 +90,10 @@ Map<DateTime, _CalendarSkyData> _visibleCaptures(app_data.AppState state) {
       _legacyDrawingForCloudType(cloudType),
       cloudType: cloudType,
       photoDataUrl: capture.photoDataUrl,
+      scoreDetail: capture.score,
+      confidence: capture.confidence,
+      description: capture.description,
+      similarShape: capture.similarShape,
     );
   }
 
@@ -108,13 +114,10 @@ CloudType _legacyCloudType(app_data.CloudType type) {
 }
 
 String _legacySeedCaptureName(app_data.SkyCapture capture, CloudType type) {
-  return switch (capture.id) {
-    'seed-20260702-sunset' => '핑크 노을',
-    'seed-20260718-sunset' => '노을구름',
-    'seed-20260724-cumulus' => '적운',
-    'seed-20260730-cirrus' => '권운',
-    _ => cloudDexInfoByType[type]?.koreanName ?? type.name,
-  };
+  if (capture.cloudName.isNotEmpty) {
+    return capture.cloudName;
+  }
+  return cloudDexInfoByType[type]?.koreanName ?? type.name;
 }
 
 Color _legacyColorForCloudType(CloudType type) {
@@ -174,67 +177,26 @@ Future<void> _recordSkyCapture() async {
   final photoDataUrl = await captureCameraFrame();
   final current = _appState.value;
   final now = DateTime.now();
-  final capture = app_data.SkyCapture(
+  final analysis = await _cloudAnalysisService.analyze(
+    photoDataUrl: photoDataUrl,
+    capturedAt: now,
+  );
+  final capture = app_data.SkyCapture.fromAnalysis(
     id: 'capture-${now.microsecondsSinceEpoch}',
     capturedAt: now,
-    cloudType: app_data.CloudType.cat,
     locationLabel: '서울 성동구',
-    score: const app_data.SkyScore(
-      total: 92,
-      composition: 88,
-      color: 95,
-      sharpness: 91,
-    ),
+    analysis: analysis,
     photoDataUrl: photoDataUrl,
   );
   final nextState = current.copyWith(
     captures: [...current.captures, capture],
-    badgeProgress: _badgeProgressAfterCapture(current, capture),
+    badgeProgress: app_data.evaluateBadgeProgress(
+      previousState: current,
+      newCapture: capture,
+    ),
   );
   _appState.value = nextState;
   await _appStorage.save(nextState);
-}
-
-Map<String, app_data.BadgeProgress> _badgeProgressAfterCapture(
-  app_data.AppState state,
-  app_data.SkyCapture capture,
-) {
-  final nextProgress = Map<String, app_data.BadgeProgress>.of(
-    state.badgeProgress,
-  );
-  final nextCaptures = [...state.captures, capture];
-  final collectedTypes = nextCaptures.map((item) => item.cloudType).toSet();
-
-  void earn(String badgeId) {
-    if (nextProgress[badgeId]?.earned == true) {
-      return;
-    }
-
-    nextProgress[badgeId] = app_data.BadgeProgress(
-      badgeId: badgeId,
-      earned: true,
-      earnedAt: capture.capturedAt,
-    );
-  }
-
-  earn('first_sky');
-  earn('first_collect');
-
-  final entry = app_data.cloudDexEntryByType[capture.cloudType];
-  if (entry?.category == app_data.CloudDexCategory.special) {
-    earn('lookalike_cloud');
-  }
-  if (entry?.category == app_data.CloudDexCategory.rare) {
-    earn('rare_cloud');
-  }
-  if (capture.cloudType == app_data.CloudType.rainbow) {
-    earn('rainbow_moment');
-  }
-  if (collectedTypes.length >= 10) {
-    earn('ten_clouds');
-  }
-
-  return nextProgress;
 }
 
 MapEntry<DateTime, _CalendarSkyData>? _latestCaptureEntry(
@@ -3140,6 +3102,15 @@ class _CalendarSkyData {
     this.drawingType, {
     this.cloudType,
     this.photoDataUrl,
+    this.scoreDetail = const app_data.SkyScore(
+      total: 0,
+      composition: 0,
+      color: 0,
+      sharpness: 0,
+    ),
+    this.confidence = 0,
+    this.description = '',
+    this.similarShape,
   });
 
   final String cloudName;
@@ -3149,6 +3120,10 @@ class _CalendarSkyData {
   final _DexDrawingType drawingType;
   final CloudType? cloudType;
   final String? photoDataUrl;
+  final app_data.SkyScore scoreDetail;
+  final double confidence;
+  final String description;
+  final String? similarShape;
 }
 
 class HomeScreen extends StatelessWidget {
@@ -3579,7 +3554,7 @@ class _FeatureShortcuts extends StatelessWidget {
             ),
             SizedBox(width: 10),
             Expanded(
-              child: _PhotoScoreTile(),
+              child: _DynamicPhotoScoreTile(),
             ),
           ],
         ),
@@ -3596,7 +3571,7 @@ class _FeatureShortcuts extends StatelessWidget {
             ),
             SizedBox(width: 10),
             Expanded(
-              child: _AiExplanationTile(),
+              child: _DynamicAiExplanationTile(),
             ),
           ],
         ),
@@ -3675,6 +3650,176 @@ class _ShortcutTile extends StatelessWidget {
   }
 }
 
+class _DynamicPhotoScoreTile extends StatelessWidget {
+  const _DynamicPhotoScoreTile();
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<app_data.AppState>(
+      valueListenable: _appState,
+      builder: (context, appState, _) {
+        final score = _latestCaptureEntry(appState)?.value.scoreDetail;
+
+        return Container(
+          height: 132,
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: Colors.white.withValues(alpha: 0.82),
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: HomeScreen._rose.withValues(alpha: 0.18)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: HomeScreen._rose.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: const Icon(
+                      Icons.speed_rounded,
+                      color: HomeScreen._rose,
+                      size: 20,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      '사진 점수',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: HomeScreen._muted,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                score == null || score.total == 0 ? '--점' : '${score.total}점',
+                style: const TextStyle(
+                  color: HomeScreen._ink,
+                  fontSize: 24,
+                  height: 1,
+                  fontWeight: FontWeight.w900,
+                ),
+              ),
+              const SizedBox(height: 9),
+              Wrap(
+                spacing: 5,
+                runSpacing: 5,
+                children: [
+                  _MiniScorePill(label: '구도', score: score?.composition ?? 0),
+                  _MiniScorePill(label: '색감', score: score?.color ?? 0),
+                  _MiniScorePill(label: '선명도', score: score?.sharpness ?? 0),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _DynamicAiExplanationTile extends StatelessWidget {
+  const _DynamicAiExplanationTile();
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<app_data.AppState>(
+      valueListenable: _appState,
+      builder: (context, appState, _) {
+        final latest = _latestCaptureEntry(appState)?.value;
+        final confidence =
+            latest == null ? null : '${(latest.confidence * 100).round()}%';
+        final description =
+            latest?.description.isNotEmpty == true ? latest!.description : null;
+        final shape = latest?.similarShape;
+
+        return Container(
+          height: 132,
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: Colors.white.withValues(alpha: 0.82),
+            borderRadius: BorderRadius.circular(22),
+            border:
+                Border.all(color: HomeScreen._amber.withValues(alpha: 0.18)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: HomeScreen._amber.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: const Icon(
+                      Icons.psychology_rounded,
+                      color: HomeScreen._amber,
+                      size: 20,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      confidence == null ? 'AI 설명' : 'Mock AI · $confidence',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: HomeScreen._muted,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Text(
+                latest?.cloudName ?? '분석 대기',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: HomeScreen._ink,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w900,
+                ),
+              ),
+              const SizedBox(height: 5),
+              Text(
+                shape == null
+                    ? description ?? '촬영하면 AI 분석 결과가 여기에 표시돼요.'
+                    : '${description ?? '특별한 모양 구름으로 기록했어요.'} · 닮은 모양 $shape',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: HomeScreen._muted,
+                  fontSize: 11,
+                  height: 1.3,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+// ignore: unused_element
 class _PhotoScoreTile extends StatelessWidget {
   const _PhotoScoreTile();
 
@@ -3776,6 +3921,7 @@ class _MiniScorePill extends StatelessWidget {
   }
 }
 
+// ignore: unused_element
 class _AiExplanationTile extends StatelessWidget {
   const _AiExplanationTile();
 

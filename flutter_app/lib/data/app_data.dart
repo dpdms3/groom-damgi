@@ -1,5 +1,7 @@
 export 'badge_catalog.dart';
+export 'badge_rules.dart';
 export 'cloud_dex_catalog.dart';
+export 'models/ai_analysis_result.dart';
 export 'models/app_state.dart';
 export 'models/badge_definition.dart';
 export 'models/badge_progress.dart';
