@@ -2,6 +2,7 @@ import 'cloud_dex_entry.dart';
 
 class AiAnalysisResult {
   const AiAnalysisResult({
+    required this.isSkyPhoto,
     required this.cloudType,
     required this.cloudName,
     required this.confidence,
@@ -14,10 +15,11 @@ class AiAnalysisResult {
   });
 
   factory AiAnalysisResult.fromJson(Map<String, Object?> json) {
+    final cloudTypeName = json['cloudType'] as String?;
     return AiAnalysisResult(
-      cloudType: CloudType.values.byName(
-        json['cloudType'] as String? ?? CloudType.cumulus.name,
-      ),
+      isSkyPhoto: json['isSkyPhoto'] as bool? ?? true,
+      cloudType:
+          cloudTypeName == null ? null : CloudType.values.byName(cloudTypeName),
       cloudName: json['cloudName'] as String? ?? '',
       confidence: _readDouble(json['confidence']),
       description: json['description'] as String? ?? '',
@@ -29,7 +31,8 @@ class AiAnalysisResult {
     );
   }
 
-  final CloudType cloudType;
+  final bool isSkyPhoto;
+  final CloudType? cloudType;
   final String cloudName;
   final double confidence;
   final String description;
@@ -41,7 +44,8 @@ class AiAnalysisResult {
 
   Map<String, Object?> toJson() {
     return {
-      'cloudType': cloudType.name,
+      'isSkyPhoto': isSkyPhoto,
+      'cloudType': cloudType?.name,
       'cloudName': cloudName,
       'confidence': confidence,
       'description': description,

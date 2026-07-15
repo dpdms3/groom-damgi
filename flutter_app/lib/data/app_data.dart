@@ -1,11 +1,17 @@
+export 'app_state_actions.dart';
 export 'badge_catalog.dart';
 export 'badge_rules.dart';
 export 'cloud_dex_catalog.dart';
+export 'demo_content.dart';
+export 'feed/feed_repository.dart';
+export 'feed/remote_feed_post.dart';
+export 'feed/supabase_feed_repository.dart';
 export 'models/ai_analysis_result.dart';
 export 'models/app_state.dart';
 export 'models/badge_definition.dart';
 export 'models/badge_progress.dart';
 export 'models/cloud_dex_entry.dart';
+export 'models/feed_post.dart';
 export 'models/sky_capture.dart';
 export 'models/sky_score.dart';
 export 'seed_data.dart';

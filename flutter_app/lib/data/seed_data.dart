@@ -8,6 +8,7 @@ AppState buildSeedAppState() {
   return AppState(
     captures: seedCaptures,
     badgeProgress: seedBadgeProgress,
+    sharedFeedPosts: const [],
   );
 }
 

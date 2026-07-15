@@ -8,7 +8,7 @@ import 'app_storage.dart';
 class LocalAppStorage implements AppStorage {
   const LocalAppStorage();
 
-  static const _stateKey = 'groom_damgi.app_state.v1';
+  static const _stateKey = 'groom_damgi.app_state.v2';
 
   @override
   Future<AppState?> load() async {

@@ -23,10 +23,17 @@ class SkyCapture {
     required AiAnalysisResult analysis,
     String? photoDataUrl,
   }) {
+    final cloudType = analysis.cloudType;
+    if (!analysis.isSkyPhoto || cloudType == null) {
+      throw ArgumentError(
+        'SkyCapture can only be created from a valid sky photo analysis.',
+      );
+    }
+
     return SkyCapture(
       id: id,
       capturedAt: capturedAt,
-      cloudType: analysis.cloudType,
+      cloudType: cloudType,
       cloudName: analysis.cloudName,
       confidence: analysis.confidence,
       description: analysis.description,

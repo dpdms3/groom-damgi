@@ -1,23 +1,27 @@
 import 'badge_progress.dart';
 import 'cloud_dex_entry.dart';
+import 'feed_post.dart';
 import 'sky_capture.dart';
 
 class AppState {
   const AppState({
     required this.captures,
     required this.badgeProgress,
+    required this.sharedFeedPosts,
   });
 
   factory AppState.empty() {
     return const AppState(
       captures: [],
       badgeProgress: {},
+      sharedFeedPosts: [],
     );
   }
 
   factory AppState.fromJson(Map<String, Object?> json) {
     final capturesJson = json['captures'];
     final badgesJson = json['badgeProgress'];
+    final sharedFeedPostsJson = json['sharedFeedPosts'];
 
     return AppState(
       captures: capturesJson is List
@@ -36,11 +40,19 @@ class AppState {
               ),
             )
           : const {},
+      sharedFeedPosts: sharedFeedPostsJson is List
+          ? sharedFeedPostsJson
+              .whereType<Map<String, Object?>>()
+              .map(FeedPost.fromJson)
+              .where((post) => post.id.isNotEmpty)
+              .toList(growable: false)
+          : const [],
     );
   }
 
   final List<SkyCapture> captures;
   final Map<String, BadgeProgress> badgeProgress;
+  final List<FeedPost> sharedFeedPosts;
 
   int get capturedSkyCount => captures.length;
 
@@ -53,10 +65,12 @@ class AppState {
   AppState copyWith({
     List<SkyCapture>? captures,
     Map<String, BadgeProgress>? badgeProgress,
+    List<FeedPost>? sharedFeedPosts,
   }) {
     return AppState(
       captures: captures ?? this.captures,
       badgeProgress: badgeProgress ?? this.badgeProgress,
+      sharedFeedPosts: sharedFeedPosts ?? this.sharedFeedPosts,
     );
   }
 
@@ -66,6 +80,7 @@ class AppState {
       'badgeProgress': badgeProgress.map(
         (key, value) => MapEntry(key, value.toJson()),
       ),
+      'sharedFeedPosts': sharedFeedPosts.map((post) => post.toJson()).toList(),
     };
   }
 }
