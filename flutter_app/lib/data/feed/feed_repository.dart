@@ -19,6 +19,10 @@ abstract class FeedRepository {
     int? scoreTotal,
   });
 
+  Future<void> hideMyFeedPost({
+    required String userId,
+  });
+
   Future<String> uploadFeedImage({
     required String userId,
     required String fileName,

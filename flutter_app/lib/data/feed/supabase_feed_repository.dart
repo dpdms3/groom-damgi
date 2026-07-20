@@ -92,6 +92,16 @@ class SupabaseFeedRepository implements FeedRepository {
   }
 
   @override
+  Future<void> hideMyFeedPost({
+    required String userId,
+  }) async {
+    await _client.from(feedTable).update({
+      'is_hidden': true,
+      'updated_at': DateTime.now().toIso8601String(),
+    }).eq('user_id', userId);
+  }
+
+  @override
   Future<String> uploadFeedImage({
     required String userId,
     required String fileName,

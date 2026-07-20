@@ -10,7 +10,7 @@ class CameraPreviewPane extends StatelessWidget {
       alignment: Alignment.center,
       padding: const EdgeInsets.all(24),
       child: Text(
-        'Chrome에서 카메라를 사용할 수 있어요',
+        'Android 앱 카메라는 다음 단계에서 연결할 예정이에요',
         textAlign: TextAlign.center,
         style: Theme.of(context).textTheme.bodyLarge?.copyWith(
               color: Colors.white,

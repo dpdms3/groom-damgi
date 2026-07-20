@@ -62,6 +62,57 @@ void main() {
       expect(restored.badgeProgress['first_sky']?.earned, isTrue);
     });
   });
+
+  group('shareCaptureToFeed', () {
+    test('recording a capture does not create a feed post', () {
+      final state = recordSkyCapture(
+        currentState: AppState.empty(),
+        capture: _capture(
+          id: 'capture-feed-source',
+          cloudType: CloudType.cumulus,
+          cloudName: '뭉게구름',
+        ),
+      );
+
+      expect(state.captures, hasLength(1));
+      expect(state.sharedFeedPosts, isEmpty);
+    });
+
+    test('creates or updates one feed post per user', () {
+      final firstCapture = _capture(
+        id: 'capture-feed-first',
+        cloudType: CloudType.cumulus,
+        cloudName: '뭉게구름',
+      );
+      final secondCapture = _capture(
+        id: 'capture-feed-second',
+        cloudType: CloudType.sunset,
+        cloudName: '노을하늘',
+      );
+
+      final firstShare = shareCaptureToFeed(
+        currentState: AppState.empty(),
+        capture: firstCapture,
+        sharedAt: DateTime(2026, 7, 15, 18),
+        ownerId: 'user-1',
+        caption: '첫 번째 하늘',
+      );
+      final secondShare = shareCaptureToFeed(
+        currentState: firstShare,
+        capture: secondCapture,
+        sharedAt: DateTime(2026, 7, 15, 19),
+        ownerId: 'user-1',
+        caption: '두 번째 하늘',
+      );
+
+      expect(secondShare.sharedFeedPosts, hasLength(1));
+      expect(
+          secondShare.sharedFeedPosts.single.sourceCaptureId, secondCapture.id);
+      expect(secondShare.sharedFeedPosts.single.caption, '두 번째 하늘');
+      expect(secondShare.sharedFeedPosts.single.id,
+          firstShare.sharedFeedPosts.single.id);
+    });
+  });
 }
 
 SkyCapture _capture({

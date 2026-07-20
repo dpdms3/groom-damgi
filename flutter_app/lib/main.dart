@@ -309,12 +309,6 @@ Future<bool> _shareCaptureToFeed(
   app_data.SkyCapture capture,
   String caption,
 ) async {
-  final repository = _remoteFeedRepository();
-  if (repository == null) {
-    _showFeedShareFailedNotice(context, message: '피드 공유 설정을 확인해 주세요.');
-    return false;
-  }
-
   final imagePayload = _feedImageUploadPayload(capture.photoDataUrl);
   if (imagePayload == null) {
     _showFeedShareFailedNotice(context, message: '공유할 사진을 다시 확인해 주세요.');
@@ -323,25 +317,30 @@ Future<bool> _shareCaptureToFeed(
 
   final userId = _currentUserId;
   final trimmedCaption = caption.trim();
-  var wasEditing = false;
+  final nextCaption =
+      trimmedCaption.isEmpty ? '마음에 남은 하늘을 피드에 남겼어요.' : trimmedCaption;
+  final currentState = _appState.value;
+  var wasEditing = _localFeedPost(currentState) != null;
 
   try {
-    wasEditing = await repository.fetchMyFeedPost(userId: userId) != null;
-    final imagePath = await repository.uploadFeedImage(
-      userId: userId,
-      fileName: 'feed_${capture.id}.${imagePayload.extension}',
-      bytes: imagePayload.bytes,
-      contentType: imagePayload.contentType,
+    final nextState = app_data.shareCaptureToFeed(
+      currentState: currentState,
+      capture: capture,
+      sharedAt: DateTime.now(),
+      ownerId: userId,
+      caption: nextCaption,
     );
-    await repository.upsertMyFeedPost(
-      userId: userId,
-      imagePath: imagePath,
-      caption: trimmedCaption.isEmpty ? '마음에 남은 하늘을 피드에 남겼어요.' : trimmedCaption,
-      cloudType: _snakeCase(capture.cloudType.name),
-      cloudName: capture.cloudName,
-      locationLabel: capture.locationLabel,
-      scoreTotal: capture.score.total,
-    );
+    await _appStorage.save(nextState);
+    _appState.value = nextState;
+    wasEditing = await _syncCaptureToRemoteFeed(
+          capture: capture,
+          imagePayload: imagePayload,
+          userId: userId,
+          caption: nextCaption,
+          wasEditing: wasEditing,
+        ) ||
+        wasEditing;
+
     if (!context.mounted) {
       return true;
     }
@@ -354,6 +353,44 @@ Future<bool> _shareCaptureToFeed(
     }
     _showFeedShareFailedNotice(context);
     return false;
+  }
+}
+
+Future<bool> _syncCaptureToRemoteFeed({
+  required app_data.SkyCapture capture,
+  required _FeedImageUploadPayload imagePayload,
+  required String userId,
+  required String caption,
+  required bool wasEditing,
+}) async {
+  final repository = _remoteFeedRepository();
+  if (repository == null) {
+    return wasEditing;
+  }
+
+  try {
+    final remoteWasEditing =
+        await repository.fetchMyFeedPost(userId: userId) != null;
+    final imagePath = await repository.uploadFeedImage(
+      userId: userId,
+      fileName: 'feed_${capture.id}.${imagePayload.extension}',
+      bytes: imagePayload.bytes,
+      contentType: imagePayload.contentType,
+    );
+    await repository.upsertMyFeedPost(
+      userId: userId,
+      imagePath: imagePath,
+      caption: caption,
+      cloudType: _snakeCase(capture.cloudType.name),
+      cloudName: capture.cloudName,
+      locationLabel: capture.locationLabel,
+      scoreTotal: capture.score.total,
+    );
+    return remoteWasEditing;
+  } catch (error, stackTrace) {
+    debugPrint('Supabase feed sync failed: $error');
+    debugPrintStack(stackTrace: stackTrace);
+    return wasEditing;
   }
 }
 
@@ -1207,29 +1244,35 @@ class _CameraShutterButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: Colors.white.withValues(alpha: 0.88),
-      shape: const CircleBorder(),
-      child: InkWell(
-        customBorder: const CircleBorder(),
-        onTap: onTap,
-        child: Container(
-          width: 82,
-          height: 82,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            border: Border.all(
-              color: Colors.white.withValues(alpha: 0.9),
-              width: 6,
-            ),
-          ),
-          child: Container(
-            width: 58,
-            height: 58,
-            decoration: const BoxDecoration(
-              color: CloudColors.accent,
-              shape: BoxShape.circle,
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: SizedBox(
+        width: 112,
+        height: 112,
+        child: Center(
+          child: Material(
+            color: Colors.white.withValues(alpha: 0.88),
+            shape: const CircleBorder(),
+            child: Container(
+              width: 82,
+              height: 82,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: 0.9),
+                  width: 6,
+                ),
+              ),
+              child: Container(
+                width: 58,
+                height: 58,
+                decoration: const BoxDecoration(
+                  color: CloudColors.accent,
+                  shape: BoxShape.circle,
+                ),
+              ),
             ),
           ),
         ),
@@ -5547,6 +5590,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
   List<_FeedItemData> _remoteItems = const [];
   bool _loadingRemoteFeed = true;
   bool _remoteFeedFailed = false;
+  bool _remoteFeedAvailable = false;
 
   late final Map<String, bool> _likedById = {
     for (final item in _baseItems) item.id: item.likedByMe,
@@ -5587,6 +5631,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
         _remoteItems = const [];
         _loadingRemoteFeed = false;
         _remoteFeedFailed = false;
+        _remoteFeedAvailable = false;
       });
       return;
     }
@@ -5613,6 +5658,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
       setState(() {
         _remoteItems = items;
         _loadingRemoteFeed = false;
+        _remoteFeedAvailable = true;
       });
     } catch (_) {
       if (!mounted) {
@@ -5622,6 +5668,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
         _remoteItems = const [];
         _loadingRemoteFeed = false;
         _remoteFeedFailed = true;
+        _remoteFeedAvailable = false;
       });
     }
   }
@@ -5652,7 +5699,9 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
       valueListenable: _appState,
       builder: (context, appState, _) {
         final items = _feedItemsForState(
+          appState: appState,
           remoteItems: _remoteItems,
+          includeLocalItems: !_remoteFeedAvailable,
         );
         final latestCapture = _latestVisiblePhotoCapture(appState);
         final latestShareableCapture =
@@ -5669,10 +5718,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                   slivers: [
                     SliverToBoxAdapter(
                       child: _FeedHeader(
-                        totalCount: (_demoModeEnabled
-                                ? app_data.demoPublicFeedBaseCount
-                                : 0) +
-                            _remoteItems.length,
+                        totalCount: items.length,
                       ),
                     ),
                     if (_loadingRemoteFeed)
@@ -5774,14 +5820,77 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
 }
 
 List<_FeedItemData> _feedItemsForState({
+  required app_data.AppState appState,
   required List<_FeedItemData> remoteItems,
+  required bool includeLocalItems,
 }) {
-  final items = [...remoteItems];
+  final items = <_FeedItemData>[];
+  final ownerIds = <String>{};
+
+  if (includeLocalItems) {
+    for (final item in _localFeedItemsForState(appState)) {
+      if (ownerIds.add(item.ownerId)) {
+        items.add(item);
+      }
+    }
+  }
+
+  for (final item in remoteItems) {
+    if (ownerIds.add(item.ownerId)) {
+      items.add(item);
+    }
+  }
 
   if (_demoModeEnabled) {
-    items.addAll(_SkyFeedScreenState._baseItems);
+    for (final item in _SkyFeedScreenState._baseItems) {
+      if (ownerIds.add(item.ownerId)) {
+        items.add(item);
+      }
+    }
   }
   return items;
+}
+
+List<_FeedItemData> _localFeedItemsForState(app_data.AppState state) {
+  final capturesById = {
+    for (final capture in _visibleDomainCaptures(state)) capture.id: capture,
+  };
+  final items = <_FeedItemData>[];
+  for (final post in _visibleSharedFeedPosts(state)) {
+    final capture = capturesById[post.sourceCaptureId];
+    if (capture == null) {
+      continue;
+    }
+    items.add(_feedItemFromLocalPost(post, capture));
+  }
+  return items;
+}
+
+_FeedItemData _feedItemFromLocalPost(
+  app_data.FeedPost post,
+  app_data.SkyCapture capture,
+) {
+  final cloudType = _legacyCloudType(capture.cloudType);
+  final typeInfo = cloudDexInfoByType[cloudType];
+  final region = _regionNameForLocation(capture.locationLabel);
+
+  return _FeedItemData(
+    id: post.id,
+    ownerId: post.ownerId,
+    cloudName: capture.cloudName,
+    category: typeInfo == null ? '오늘의 하늘' : _categoryFeedLabel(typeInfo),
+    authorName: post.authorName,
+    authorRegion: region,
+    mood: '사진 점수 ${capture.score.total}',
+    caption: post.caption,
+    likeCount: post.likeCount,
+    likedByMe: post.likedByMe,
+    timeOfDay: _feedTimeOfDay(post.createdAt),
+    createdAt: _relativeFeedTime(post.createdAt),
+    color: _legacyColorForCloudType(cloudType),
+    drawingType: _legacyDrawingForCloudType(cloudType),
+    photoDataUrl: capture.photoDataUrl,
+  );
 }
 
 _FeedItemData _feedItemFromRemotePost(

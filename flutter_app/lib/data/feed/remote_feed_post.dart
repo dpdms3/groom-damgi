@@ -59,6 +59,7 @@ class RemoteFeedPost {
       'cloud_name': cloudName,
       'location_label': locationLabel,
       'score_total': scoreTotal,
+      'is_hidden': false,
       'updated_at': updatedAt.toIso8601String(),
     };
   }
