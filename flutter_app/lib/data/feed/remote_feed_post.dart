@@ -6,6 +6,7 @@ class RemoteFeedPost {
     required this.imagePath,
     required this.createdAt,
     required this.updatedAt,
+    this.sourceCaptureId,
     this.cloudType,
     this.cloudName,
     this.locationLabel,
@@ -22,6 +23,8 @@ class RemoteFeedPost {
       userId: json['user_id'] as String? ?? '',
       caption: json['caption'] as String? ?? '',
       imagePath: json['image_path'] as String? ?? '',
+      sourceCaptureId: json['source_capture_id'] as String? ??
+          _sourceCaptureIdFromImagePath(json['image_path'] as String?),
       cloudType: json['cloud_type'] as String?,
       cloudName: json['cloud_name'] as String?,
       locationLabel: json['location_label'] as String?,
@@ -39,6 +42,7 @@ class RemoteFeedPost {
   final String userId;
   final String caption;
   final String imagePath;
+  final String? sourceCaptureId;
   final String? cloudType;
   final String? cloudName;
   final String? locationLabel;
@@ -63,6 +67,28 @@ class RemoteFeedPost {
       'updated_at': updatedAt.toIso8601String(),
     };
   }
+}
+
+String? _sourceCaptureIdFromImagePath(String? imagePath) {
+  final value = imagePath?.trim();
+  if (value == null || value.isEmpty) {
+    return null;
+  }
+
+  final uri = Uri.tryParse(value);
+  final lastSegment = uri != null && uri.pathSegments.isNotEmpty
+      ? uri.pathSegments.last
+      : value;
+  final dotIndex = lastSegment.lastIndexOf('.');
+  final fileName =
+      dotIndex <= 0 ? lastSegment : lastSegment.substring(0, dotIndex);
+  if (fileName.startsWith('feed_capture-')) {
+    return fileName.substring('feed_'.length);
+  }
+  if (fileName.startsWith('capture-')) {
+    return fileName;
+  }
+  return null;
 }
 
 DateTime _readDate(Object? value) {

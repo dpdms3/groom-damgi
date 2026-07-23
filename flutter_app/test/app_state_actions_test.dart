@@ -113,6 +113,21 @@ void main() {
           firstShare.sharedFeedPosts.single.id);
     });
   });
+
+  group('RemoteFeedPost', () {
+    test('infers source capture id from uploaded image path', () {
+      final post = RemoteFeedPost.fromJson({
+        'id': 'remote-1',
+        'user_id': 'user-1',
+        'caption': '원격 피드',
+        'image_path': 'user-1/feed_capture-123.jpg',
+        'created_at': '2026-07-15T18:00:00Z',
+        'updated_at': '2026-07-15T18:00:00Z',
+      });
+
+      expect(post.sourceCaptureId, 'capture-123');
+    });
+  });
 }
 
 SkyCapture _capture({

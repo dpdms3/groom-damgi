@@ -304,6 +304,31 @@ app_data.FeedPost? _localFeedPost(app_data.AppState state) {
   return null;
 }
 
+_FeedItemData? _currentUserFeedItem(List<_FeedItemData> items) {
+  for (final item in items) {
+    if (item.ownerId == _currentUserId) {
+      return item;
+    }
+  }
+  return null;
+}
+
+app_data.SkyCapture? _captureForFeedItem(
+  app_data.AppState state,
+  _FeedItemData item,
+) {
+  final sourceCaptureId = item.sourceCaptureId;
+  if (sourceCaptureId == null || sourceCaptureId.isEmpty) {
+    return null;
+  }
+  for (final capture in _shareablePhotoCaptures(state)) {
+    if (capture.id == sourceCaptureId) {
+      return capture;
+    }
+  }
+  return null;
+}
+
 Future<bool> _shareCaptureToFeed(
   BuildContext context,
   app_data.SkyCapture capture,
@@ -1195,6 +1220,17 @@ void _showFeedShareFailedNotice(
       SnackBar(
         content: Text(message),
         duration: const Duration(seconds: 2),
+      ),
+    );
+}
+
+void _showFeedLikeFailedNotice(BuildContext context) {
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      const SnackBar(
+        content: Text('하트를 반영하지 못했어요. 잠시 후 다시 시도해 주세요.'),
+        duration: Duration(seconds: 2),
       ),
     );
 }
@@ -5599,6 +5635,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
     for (final item in _baseItems) item.id: item.likeCount,
   };
   final Set<String> _pulsingLikes = <String>{};
+  final Set<String> _syncingLikeIds = <String>{};
 
   @override
   void initState() {
@@ -5643,6 +5680,16 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
 
     try {
       final posts = await repository.fetchPublicFeed();
+      var likeStates = const <String, app_data.FeedPostLikeState>{};
+      try {
+        likeStates = await repository.fetchFeedPostLikeStates(
+          postIds: [for (final post in posts) post.id],
+          userId: _currentUserId,
+        );
+      } catch (error, stackTrace) {
+        debugPrint('Supabase feed like fetch failed: $error');
+        debugPrintStack(stackTrace: stackTrace);
+      }
       final items = [
         for (final post in posts)
           _feedItemFromRemotePost(
@@ -5650,12 +5697,17 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
             imageUrl: post.imagePath.isEmpty
                 ? null
                 : repository.publicImageUrl(post.imagePath),
+            likeState: likeStates[post.id],
           ),
       ];
       if (!mounted) {
         return;
       }
       setState(() {
+        for (final item in items) {
+          _likedById.remove(item.id);
+          _likeCounts.remove(item.id);
+        }
         _remoteItems = items;
         _loadingRemoteFeed = false;
         _remoteFeedAvailable = true;
@@ -5673,14 +5725,25 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
     }
   }
 
-  void _toggleLike(_FeedItemData item) {
+  Future<void> _toggleLike(_FeedItemData item) async {
+    if (_syncingLikeIds.contains(item.id)) {
+      return;
+    }
     HapticFeedback.lightImpact();
-    final liked = _likedById[item.id] ?? false;
+    final previousLiked = _likedById[item.id] ?? item.likedByMe;
+    final previousCount = _likeCounts[item.id] ?? item.likeCount;
+    final nextLiked = !previousLiked;
+    final nextCount = previousCount + (nextLiked ? 1 : -1);
+    final repository = _remoteFeedRepository();
+    final syncRemote = repository != null && _remoteFeedAvailable;
+
     setState(() {
-      _likedById[item.id] = !liked;
-      _likeCounts[item.id] =
-          (_likeCounts[item.id] ?? item.likeCount) + (liked ? -1 : 1);
+      _likedById[item.id] = nextLiked;
+      _likeCounts[item.id] = nextCount < 0 ? 0 : nextCount;
       _pulsingLikes.add(item.id);
+      if (syncRemote) {
+        _syncingLikeIds.add(item.id);
+      }
     });
 
     Future<void>.delayed(const Duration(milliseconds: 250), () {
@@ -5691,6 +5754,42 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
         _pulsingLikes.remove(item.id);
       });
     });
+
+    if (repository == null || !_remoteFeedAvailable) {
+      return;
+    }
+
+    try {
+      final likeState = await repository.setFeedPostLiked(
+        postId: item.id,
+        userId: _currentUserId,
+        liked: nextLiked,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _likedById[item.id] = likeState.likedByMe;
+        _likeCounts[item.id] = likeState.likeCount;
+      });
+    } catch (error, stackTrace) {
+      debugPrint('Supabase feed like sync failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _likedById[item.id] = previousLiked;
+        _likeCounts[item.id] = previousCount;
+      });
+      _showFeedLikeFailedNotice(context);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _syncingLikeIds.remove(item.id);
+        });
+      }
+    }
   }
 
   @override
@@ -5704,8 +5803,11 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
           includeLocalItems: !_remoteFeedAvailable,
         );
         final latestCapture = _latestVisiblePhotoCapture(appState);
-        final latestShareableCapture =
-            _localFeedPost(appState) == null ? latestCapture : null;
+        final currentUserFeedItem = _currentUserFeedItem(items);
+        final showFeedComposeEntry = !_loadingRemoteFeed &&
+            items.isNotEmpty &&
+            currentUserFeedItem == null &&
+            latestCapture != null;
         return Scaffold(
           backgroundColor: CloudColors.background,
           body: Stack(
@@ -5721,6 +5823,30 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                         totalCount: items.length,
                       ),
                     ),
+                    if (showFeedComposeEntry)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(
+                            CloudLayout.screenPadding,
+                            CloudLayout.pageTopGap,
+                            CloudLayout.screenPadding,
+                            0,
+                          ),
+                          child: Center(
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                  maxWidth: CloudLayout.maxContentWidth),
+                              child: _FeedComposeEntryButton(
+                                onTap: () => _openFeedComposeSheet(
+                                  context,
+                                  initialCapture: latestCapture,
+                                  onShared: _loadRemoteFeed,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     if (_loadingRemoteFeed)
                       SliverToBoxAdapter(
                         child: Padding(
@@ -5751,7 +5877,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                               constraints: const BoxConstraints(
                                   maxWidth: CloudLayout.maxContentWidth),
                               child: _FeedEmptyState(
-                                latestCapture: latestShareableCapture,
+                                latestCapture: latestCapture,
                                 remoteFeedFailed: _remoteFeedFailed,
                                 onShared: _loadRemoteFeed,
                               ),
@@ -5761,9 +5887,11 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                       )
                     else
                       SliverPadding(
-                        padding: const EdgeInsets.fromLTRB(
+                        padding: EdgeInsets.fromLTRB(
                             CloudLayout.screenPadding,
-                            CloudLayout.pageTopGap,
+                            showFeedComposeEntry
+                                ? 12.0
+                                : CloudLayout.pageTopGap,
                             CloudLayout.screenPadding,
                             CloudLayout.bottomNavClearance),
                         sliver: SliverList(
@@ -5786,10 +5914,17 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                                       likeCount: _likeCounts[item.id] ??
                                           item.likeCount,
                                       pulsing: _pulsingLikes.contains(item.id),
-                                      onLike: () => _toggleLike(item),
+                                      onLike: () {
+                                        _toggleLike(item);
+                                      },
                                       onEdit: item.ownerId == _currentUserId
                                           ? () => _openFeedComposeSheet(
                                                 context,
+                                                initialCapture:
+                                                    _captureForFeedItem(
+                                                  appState,
+                                                  item,
+                                                ),
                                                 initialCaption: item.caption,
                                                 editing: true,
                                                 onShared: _loadRemoteFeed,
@@ -5877,6 +6012,7 @@ _FeedItemData _feedItemFromLocalPost(
   return _FeedItemData(
     id: post.id,
     ownerId: post.ownerId,
+    sourceCaptureId: post.sourceCaptureId,
     cloudName: capture.cloudName,
     category: typeInfo == null ? '오늘의 하늘' : _categoryFeedLabel(typeInfo),
     authorName: post.authorName,
@@ -5896,6 +6032,7 @@ _FeedItemData _feedItemFromLocalPost(
 _FeedItemData _feedItemFromRemotePost(
   app_data.RemoteFeedPost post, {
   required String? imageUrl,
+  app_data.FeedPostLikeState? likeState,
 }) {
   final cloudType = _cloudTypeFromRemote(post.cloudType);
   final typeInfo = cloudType == null ? null : cloudDexInfoByType[cloudType];
@@ -5912,14 +6049,15 @@ _FeedItemData _feedItemFromRemotePost(
   return _FeedItemData(
     id: post.id,
     ownerId: post.userId,
+    sourceCaptureId: post.sourceCaptureId,
     cloudName: post.cloudName ?? '오늘의 하늘',
     category: typeInfo == null ? '오늘의 하늘' : _categoryFeedLabel(typeInfo),
     authorName: post.authorName,
     authorRegion: region,
     mood: post.scoreTotal == null ? '오늘의 하늘' : '사진 점수 ${post.scoreTotal}',
     caption: post.caption,
-    likeCount: post.likeCount,
-    likedByMe: post.likedByMe,
+    likeCount: likeState?.likeCount ?? post.likeCount,
+    likedByMe: likeState?.likedByMe ?? post.likedByMe,
     timeOfDay: _feedTimeOfDay(post.updatedAt),
     createdAt: _relativeFeedTime(post.updatedAt),
     color: color,
@@ -5955,6 +6093,7 @@ List<_FeedItemData> _demoFeedItems() {
       _FeedItemData(
         id: item.id,
         ownerId: 'demo-${item.id}',
+        sourceCaptureId: null,
         cloudName: item.cloudName,
         category: item.category,
         authorName: item.authorName,
@@ -6006,6 +6145,7 @@ class _FeedItemData {
   const _FeedItemData({
     required this.id,
     required this.ownerId,
+    required this.sourceCaptureId,
     required this.cloudName,
     required this.category,
     required this.authorName,
@@ -6023,6 +6163,7 @@ class _FeedItemData {
 
   final String id;
   final String ownerId;
+  final String? sourceCaptureId;
   final String cloudName;
   final String category;
   final String authorName;
@@ -6111,6 +6252,34 @@ class _FeedHeader extends StatelessWidget {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _FeedComposeEntryButton extends StatelessWidget {
+  const _FeedComposeEntryButton({
+    required this.onTap,
+  });
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: double.infinity,
+      child: FilledButton.icon(
+        onPressed: onTap,
+        style: FilledButton.styleFrom(
+          minimumSize: const Size.fromHeight(48),
+          backgroundColor: CloudColors.accent,
+          foregroundColor: Colors.white,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+          ),
+        ),
+        icon: const Icon(Icons.ios_share_rounded, size: 18),
+        label: const Text('내 하늘 공유하기'),
       ),
     );
   }
@@ -6755,16 +6924,69 @@ class _FeedMapButton extends StatelessWidget {
   }
 }
 
-class SkyMapScreen extends StatelessWidget {
+class SkyMapScreen extends StatefulWidget {
   const SkyMapScreen({super.key});
+
+  @override
+  State<SkyMapScreen> createState() => _SkyMapScreenState();
+}
+
+class _SkyMapScreenState extends State<SkyMapScreen> {
+  List<app_data.RemoteFeedPost> _remoteMapPosts = const [];
+  bool _remoteMapAvailable = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadRemoteMapPosts();
+  }
+
+  Future<void> _loadRemoteMapPosts() async {
+    final repository = _remoteFeedRepository();
+    if (repository == null) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _remoteMapPosts = const [];
+        _remoteMapAvailable = false;
+      });
+      return;
+    }
+
+    try {
+      final posts = await repository.fetchPublicFeed();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _remoteMapPosts = posts;
+        _remoteMapAvailable = true;
+      });
+    } catch (error, stackTrace) {
+      debugPrint('Supabase sky map fetch failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _remoteMapPosts = const [];
+        _remoteMapAvailable = false;
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder<app_data.AppState>(
       valueListenable: _appState,
       builder: (context, appState, _) {
-        final regions = _skyRegionRanksForState(appState);
-        final hasHiddenLocationCaptures = _hasHiddenLocationCaptures(appState);
+        final regions = _remoteMapAvailable
+            ? _skyRegionRanksForRemotePosts(_remoteMapPosts)
+            : _skyRegionRanksForState(appState);
+        final hasHiddenLocationCaptures = _remoteMapAvailable
+            ? _hasHiddenLocationRemotePosts(_remoteMapPosts)
+            : _hasHiddenLocationCaptures(appState);
         final totalCount =
             regions.fold<int>(0, (sum, item) => sum + item.count);
         final summary = totalCount == 0
@@ -6773,100 +6995,105 @@ class SkyMapScreen extends StatelessWidget {
 
         return Scaffold(
           backgroundColor: CloudColors.background,
-          body: CustomScrollView(
-            slivers: [
-              SliverToBoxAdapter(
-                child: Container(
-                  padding: const EdgeInsets.fromLTRB(
-                      CloudLayout.screenPadding,
-                      CloudLayout.headerTopPadding,
-                      CloudLayout.screenPadding,
-                      CloudLayout.headerTopPadding),
-                  decoration:
-                      const BoxDecoration(gradient: CloudGradients.skyHeader),
-                  child: SafeArea(
-                    bottom: false,
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                            maxWidth: CloudLayout.maxContentWidth),
-                        child: Stack(
-                          alignment: Alignment.center,
-                          children: [
-                            Align(
-                              alignment: Alignment.centerLeft,
-                              child: _FeedBackButton(
-                                onTap: () => Navigator.of(context).pop(),
+          body: RefreshIndicator(
+            color: CloudColors.accent,
+            onRefresh: _loadRemoteMapPosts,
+            child: CustomScrollView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              slivers: [
+                SliverToBoxAdapter(
+                  child: Container(
+                    padding: const EdgeInsets.fromLTRB(
+                        CloudLayout.screenPadding,
+                        CloudLayout.headerTopPadding,
+                        CloudLayout.screenPadding,
+                        CloudLayout.headerTopPadding),
+                    decoration:
+                        const BoxDecoration(gradient: CloudGradients.skyHeader),
+                    child: SafeArea(
+                      bottom: false,
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                              maxWidth: CloudLayout.maxContentWidth),
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: _FeedBackButton(
+                                  onTap: () => Navigator.of(context).pop(),
+                                ),
                               ),
-                            ),
-                            Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  '하늘 지도',
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .titleLarge
-                                      ?.copyWith(
-                                        color: CloudColors.textPrimary,
-                                        fontSize: 24,
-                                        fontWeight: FontWeight.w700,
-                                        letterSpacing: 0,
-                                      ),
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  summary,
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .bodySmall
-                                      ?.copyWith(
-                                        color: CloudColors.textSecondary,
-                                        fontSize: 12,
-                                        letterSpacing: 0,
-                                      ),
-                                ),
-                              ],
-                            ),
-                          ],
+                              Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '하늘 지도',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .titleLarge
+                                        ?.copyWith(
+                                          color: CloudColors.textPrimary,
+                                          fontSize: 24,
+                                          fontWeight: FontWeight.w700,
+                                          letterSpacing: 0,
+                                        ),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    summary,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodySmall
+                                        ?.copyWith(
+                                          color: CloudColors.textSecondary,
+                                          fontSize: 12,
+                                          letterSpacing: 0,
+                                        ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ),
-              ),
-              SliverToBoxAdapter(
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(
-                        maxWidth: CloudLayout.maxContentWidth),
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(
-                          CloudLayout.screenPadding,
-                          CloudLayout.screenPadding,
-                          CloudLayout.screenPadding,
-                          28),
-                      child: regions.isEmpty
-                          ? _SkyMapEmptyState(
-                              showLocationNotice: hasHiddenLocationCaptures,
-                            )
-                          : Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                _SkyRegionBubbleMap(regions: regions),
-                                const SizedBox(height: 24),
-                                _RegionRankingCard(regions: regions),
-                                if (hasHiddenLocationCaptures) ...[
-                                  const SizedBox(height: 12),
-                                  const _SkyMapLocationNotice(),
+                SliverToBoxAdapter(
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                          maxWidth: CloudLayout.maxContentWidth),
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(
+                            CloudLayout.screenPadding,
+                            CloudLayout.screenPadding,
+                            CloudLayout.screenPadding,
+                            28),
+                        child: regions.isEmpty
+                            ? _SkyMapEmptyState(
+                                showLocationNotice: hasHiddenLocationCaptures,
+                              )
+                            : Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  _SkyRegionBubbleMap(regions: regions),
+                                  const SizedBox(height: 24),
+                                  _RegionRankingCard(regions: regions),
+                                  if (hasHiddenLocationCaptures) ...[
+                                    const SizedBox(height: 12),
+                                    const _SkyMapLocationNotice(),
+                                  ],
                                 ],
-                              ],
-                            ),
+                              ),
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         );
       },
@@ -6910,6 +7137,32 @@ List<_SkyRegionRank> _skyRegionRanksForState(app_data.AppState state) {
     userIdsByRegion.putIfAbsent(region, () => <String>{}).add(userId);
   }
 
+  return _skyRegionRanksFromUserIds(userIdsByRegion);
+}
+
+List<_SkyRegionRank> _skyRegionRanksForRemotePosts(
+  List<app_data.RemoteFeedPost> posts,
+) {
+  final userIdsByRegion = <String, Set<String>>{};
+  for (final post in posts) {
+    final locationLabel = post.locationLabel?.trim();
+    if (locationLabel == null || locationLabel.isEmpty) {
+      continue;
+    }
+    final region = _regionNameForLocation(locationLabel);
+    if (!_isVisibleSkyMapRegion(region)) {
+      continue;
+    }
+    final userId = post.userId.isEmpty ? post.id : post.userId;
+    userIdsByRegion.putIfAbsent(region, () => <String>{}).add(userId);
+  }
+
+  return _skyRegionRanksFromUserIds(userIdsByRegion);
+}
+
+List<_SkyRegionRank> _skyRegionRanksFromUserIds(
+  Map<String, Set<String>> userIdsByRegion,
+) {
   final entries = userIdsByRegion.entries
       .map((entry) => MapEntry(entry.key, entry.value.length))
       .toList()
@@ -6937,6 +7190,17 @@ String _ownerIdForCapture(app_data.SkyCapture capture) {
 bool _hasHiddenLocationCaptures(app_data.AppState state) {
   return _visibleDomainCaptures(state).any((capture) {
     final region = _regionNameForLocation(capture.locationLabel);
+    return !_isVisibleSkyMapRegion(region);
+  });
+}
+
+bool _hasHiddenLocationRemotePosts(List<app_data.RemoteFeedPost> posts) {
+  return posts.any((post) {
+    final locationLabel = post.locationLabel?.trim();
+    if (locationLabel == null || locationLabel.isEmpty) {
+      return true;
+    }
+    final region = _regionNameForLocation(locationLabel);
     return !_isVisibleSkyMapRegion(region);
   });
 }

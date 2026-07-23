@@ -9,11 +9,13 @@ class SupabaseFeedRepository implements FeedRepository {
   const SupabaseFeedRepository({
     required SupabaseClient client,
     this.feedTable = 'feed_posts',
+    this.feedLikeTable = 'feed_post_likes',
     this.feedImageBucket = 'feed-images',
   }) : _client = client;
 
   final SupabaseClient _client;
   final String feedTable;
+  final String feedLikeTable;
   final String feedImageBucket;
 
   String publicImageUrl(String imagePath) {
@@ -92,13 +94,77 @@ class SupabaseFeedRepository implements FeedRepository {
   }
 
   @override
-  Future<void> hideMyFeedPost({
+  Future<Map<String, FeedPostLikeState>> fetchFeedPostLikeStates({
+    required List<String> postIds,
     required String userId,
   }) async {
-    await _client.from(feedTable).update({
-      'is_hidden': true,
-      'updated_at': DateTime.now().toIso8601String(),
-    }).eq('user_id', userId);
+    if (postIds.isEmpty) {
+      return const {};
+    }
+
+    final uniquePostIds = postIds.toSet().toList(growable: false);
+    final rows = await _client
+        .from(feedLikeTable)
+        .select('post_id,user_id')
+        .inFilter('post_id', uniquePostIds);
+
+    final countsByPostId = <String, int>{
+      for (final postId in uniquePostIds) postId: 0,
+    };
+    final likedByMePostIds = <String>{};
+
+    for (final row in rows.whereType<Map<String, Object?>>()) {
+      final postId = row['post_id'] as String?;
+      if (postId == null || !countsByPostId.containsKey(postId)) {
+        continue;
+      }
+      countsByPostId[postId] = countsByPostId[postId]! + 1;
+      if (row['user_id'] == userId) {
+        likedByMePostIds.add(postId);
+      }
+    }
+
+    return {
+      for (final postId in uniquePostIds)
+        postId: FeedPostLikeState(
+          likeCount: countsByPostId[postId] ?? 0,
+          likedByMe: likedByMePostIds.contains(postId),
+        ),
+    };
+  }
+
+  @override
+  Future<FeedPostLikeState> setFeedPostLiked({
+    required String postId,
+    required String userId,
+    required bool liked,
+  }) async {
+    if (liked) {
+      await _client.from(feedLikeTable).upsert(
+        {
+          'post_id': postId,
+          'user_id': userId,
+        },
+        onConflict: 'post_id,user_id',
+        ignoreDuplicates: true,
+      );
+    } else {
+      await _client
+          .from(feedLikeTable)
+          .delete()
+          .eq('post_id', postId)
+          .eq('user_id', userId);
+    }
+
+    final states = await fetchFeedPostLikeStates(
+      postIds: [postId],
+      userId: userId,
+    );
+    return states[postId] ??
+        const FeedPostLikeState(
+          likeCount: 0,
+          likedByMe: false,
+        );
   }
 
   @override

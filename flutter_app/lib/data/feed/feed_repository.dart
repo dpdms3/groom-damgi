@@ -2,6 +2,16 @@ import 'dart:typed_data';
 
 import 'remote_feed_post.dart';
 
+class FeedPostLikeState {
+  const FeedPostLikeState({
+    required this.likeCount,
+    required this.likedByMe,
+  });
+
+  final int likeCount;
+  final bool likedByMe;
+}
+
 abstract class FeedRepository {
   Future<List<RemoteFeedPost>> fetchPublicFeed();
 
@@ -19,8 +29,15 @@ abstract class FeedRepository {
     int? scoreTotal,
   });
 
-  Future<void> hideMyFeedPost({
+  Future<Map<String, FeedPostLikeState>> fetchFeedPostLikeStates({
+    required List<String> postIds,
     required String userId,
+  });
+
+  Future<FeedPostLikeState> setFeedPostLiked({
+    required String postId,
+    required String userId,
+    required bool liked,
   });
 
   Future<String> uploadFeedImage({
