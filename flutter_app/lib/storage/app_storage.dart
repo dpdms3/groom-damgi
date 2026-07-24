@@ -1,9 +1,9 @@
 import '../data/models/app_state.dart';
 
 abstract class AppStorage {
-  Future<AppState?> load();
+  Future<AppState?> load({String? userId});
 
-  Future<void> save(AppState state);
+  Future<void> save(AppState state, {String? userId});
 
-  Future<void> clear();
+  Future<void> clear({String? userId});
 }

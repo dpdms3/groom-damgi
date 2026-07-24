@@ -7,64 +7,95 @@ class AchievementListScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: CloudColors.background,
-      body: ValueListenableBuilder<app_data.AppState>(
-        valueListenable: _appState,
-        builder: (context, appState, _) {
-          final achievements = _buildAchievementData(appState);
+      body: ValueListenableBuilder<_AuthSessionSnapshot>(
+        valueListenable: _authSession,
+        builder: (context, auth, _) {
+          return ValueListenableBuilder<app_data.AppState>(
+            valueListenable: _appState,
+            builder: (context, appState, _) {
+              final visibleState =
+                  auth.isSignedIn ? appState : app_data.AppState.empty();
+              final achievements = _buildAchievementData(visibleState);
 
-          return CustomScrollView(
-            slivers: [
-              SliverToBoxAdapter(
-                child: Container(
-                  padding: const EdgeInsets.fromLTRB(
-                      CloudLayout.screenPadding,
-                      CloudLayout.headerTopPadding,
-                      CloudLayout.screenPadding,
-                      20),
-                  decoration:
-                      const BoxDecoration(gradient: CloudGradients.skyHeader),
-                  child: SafeArea(
-                    bottom: false,
-                    child: Row(
-                      children: [
-                        _FeedBackButton(
-                            onTap: () => Navigator.of(context).pop()),
-                        const SizedBox(width: 12),
-                        Text(
-                          '업적 전체보기',
-                          style:
-                              Theme.of(context).textTheme.titleLarge?.copyWith(
+              return CustomScrollView(
+                slivers: [
+                  SliverToBoxAdapter(
+                    child: Container(
+                      padding: const EdgeInsets.fromLTRB(
+                          CloudLayout.screenPadding,
+                          CloudLayout.headerTopPadding,
+                          CloudLayout.screenPadding,
+                          20),
+                      decoration: const BoxDecoration(
+                          gradient: CloudGradients.skyHeader),
+                      child: SafeArea(
+                        bottom: false,
+                        child: Row(
+                          children: [
+                            _FeedBackButton(
+                                onTap: () => Navigator.of(context).pop()),
+                            const SizedBox(width: 12),
+                            Text(
+                              '업적 전체보기',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleLarge
+                                  ?.copyWith(
                                     color: CloudColors.textPrimary,
                                     fontSize: 24,
                                     letterSpacing: 0,
                                   ),
+                            ),
+                          ],
                         ),
-                      ],
+                      ),
                     ),
                   ),
-                ),
-              ),
-              SliverPadding(
-                padding: const EdgeInsets.fromLTRB(
-                    CloudLayout.screenPadding,
-                    CloudLayout.headerTopPadding,
-                    CloudLayout.screenPadding,
-                    26),
-                sliver: SliverGrid(
-                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                    maxCrossAxisExtent: 170,
-                    mainAxisExtent: 146,
-                    mainAxisSpacing: 12,
-                    crossAxisSpacing: 12,
+                  if (!auth.isSignedIn)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(
+                          CloudLayout.screenPadding,
+                          CloudLayout.pageTopGap,
+                          CloudLayout.screenPadding,
+                          0,
+                        ),
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                                maxWidth: CloudLayout.maxContentWidth),
+                            child: const _AuthPromptCard(
+                              title: '로그인하면 배지를 얻을 수 있어요',
+                              description: '촬영하고 구름을 수집하면 잠긴 배지가 하나씩 열려요.',
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  SliverPadding(
+                    padding: EdgeInsets.fromLTRB(
+                        CloudLayout.screenPadding,
+                        auth.isSignedIn ? CloudLayout.headerTopPadding : 14,
+                        CloudLayout.screenPadding,
+                        26),
+                    sliver: SliverGrid(
+                      gridDelegate:
+                          const SliverGridDelegateWithMaxCrossAxisExtent(
+                        maxCrossAxisExtent: 170,
+                        mainAxisExtent: 146,
+                        mainAxisSpacing: 12,
+                        crossAxisSpacing: 12,
+                      ),
+                      delegate: SliverChildBuilderDelegate(
+                        (context, index) =>
+                            _AchievementGridTile(data: achievements[index]),
+                        childCount: achievements.length,
+                      ),
+                    ),
                   ),
-                  delegate: SliverChildBuilderDelegate(
-                    (context, index) =>
-                        _AchievementGridTile(data: achievements[index]),
-                    childCount: achievements.length,
-                  ),
-                ),
-              ),
-            ],
+                ],
+              );
+            },
           );
         },
       ),

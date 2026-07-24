@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'feed_repository.dart';
+import 'remote_feed_comment.dart';
 import 'remote_feed_post.dart';
 
 class SupabaseFeedRepository implements FeedRepository {
@@ -10,12 +11,14 @@ class SupabaseFeedRepository implements FeedRepository {
     required SupabaseClient client,
     this.feedTable = 'feed_posts',
     this.feedLikeTable = 'feed_post_likes',
+    this.feedCommentTable = 'feed_comments',
     this.feedImageBucket = 'feed-images',
   }) : _client = client;
 
   final SupabaseClient _client;
   final String feedTable;
   final String feedLikeTable;
+  final String feedCommentTable;
   final String feedImageBucket;
 
   String publicImageUrl(String imagePath) {
@@ -62,10 +65,13 @@ class SupabaseFeedRepository implements FeedRepository {
     required String userId,
     required String imagePath,
     required String caption,
+    required String authorName,
     String? cloudType,
     String? cloudName,
     String? locationLabel,
     int? scoreTotal,
+    double cropX = 0,
+    double cropY = 0,
   }) async {
     final now = DateTime.now();
     final post = RemoteFeedPost(
@@ -73,10 +79,13 @@ class SupabaseFeedRepository implements FeedRepository {
       userId: userId,
       caption: caption,
       imagePath: imagePath,
+      authorName: authorName,
       cloudType: cloudType,
       cloudName: cloudName,
       locationLabel: locationLabel,
       scoreTotal: scoreTotal,
+      cropX: cropX,
+      cropY: cropY,
       createdAt: now,
       updatedAt: now,
     );
@@ -90,6 +99,29 @@ class SupabaseFeedRepository implements FeedRepository {
         .select()
         .single();
 
+    return RemoteFeedPost.fromJson(row);
+  }
+
+  @override
+  Future<RemoteFeedPost?> updateMyFeedPostText({
+    required String userId,
+    required String caption,
+    required String authorName,
+  }) async {
+    final row = await _client
+        .from(feedTable)
+        .update({
+          'caption': caption,
+          'author_name': authorName,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        })
+        .eq('user_id', userId)
+        .select()
+        .maybeSingle();
+
+    if (row == null) {
+      return null;
+    }
     return RemoteFeedPost.fromJson(row);
   }
 
@@ -165,6 +197,78 @@ class SupabaseFeedRepository implements FeedRepository {
           likeCount: 0,
           likedByMe: false,
         );
+  }
+
+  @override
+  Future<Map<String, int>> fetchFeedCommentCounts({
+    required List<String> postIds,
+  }) async {
+    if (postIds.isEmpty) {
+      return const {};
+    }
+
+    final uniquePostIds = postIds.toSet().toList(growable: false);
+    final rows = await _client
+        .from(feedCommentTable)
+        .select('post_id')
+        .eq('is_hidden', false)
+        .inFilter('post_id', uniquePostIds);
+
+    final countsByPostId = <String, int>{
+      for (final postId in uniquePostIds) postId: 0,
+    };
+    for (final row in rows.whereType<Map<String, Object?>>()) {
+      final postId = row['post_id'] as String?;
+      if (postId == null || !countsByPostId.containsKey(postId)) {
+        continue;
+      }
+      countsByPostId[postId] = countsByPostId[postId]! + 1;
+    }
+    return countsByPostId;
+  }
+
+  @override
+  Future<List<RemoteFeedComment>> fetchFeedComments({
+    required String postId,
+  }) async {
+    final rows = await _client
+        .from(feedCommentTable)
+        .select()
+        .eq('post_id', postId)
+        .eq('is_hidden', false)
+        .order('created_at', ascending: true);
+
+    return rows
+        .whereType<Map<String, Object?>>()
+        .map(RemoteFeedComment.fromJson)
+        .where((comment) => comment.id.isNotEmpty && comment.body.isNotEmpty)
+        .toList(growable: false);
+  }
+
+  @override
+  Future<RemoteFeedComment> createFeedComment({
+    required String postId,
+    required String userId,
+    required String authorName,
+    required String body,
+  }) async {
+    final comment = RemoteFeedComment(
+      id: '',
+      postId: postId,
+      userId: userId,
+      authorName: authorName,
+      body: body,
+      createdAt: DateTime.now(),
+      updatedAt: DateTime.now(),
+    );
+
+    final row = await _client
+        .from(feedCommentTable)
+        .insert(comment.toInsertJson())
+        .select()
+        .single();
+
+    return RemoteFeedComment.fromJson(row);
   }
 
   @override

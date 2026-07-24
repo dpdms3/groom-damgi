@@ -10,10 +10,18 @@ class LocalAppStorage implements AppStorage {
 
   static const _stateKey = 'groom_damgi.app_state.v2';
 
+  String _keyForUser(String? userId) {
+    final value = userId?.trim();
+    if (value == null || value.isEmpty) {
+      return _stateKey;
+    }
+    return '$_stateKey.$value';
+  }
+
   @override
-  Future<AppState?> load() async {
+  Future<AppState?> load({String? userId}) async {
     final preferences = await SharedPreferences.getInstance();
-    final rawState = preferences.getString(_stateKey);
+    final rawState = preferences.getString(_keyForUser(userId));
     if (rawState == null || rawState.isEmpty) {
       return null;
     }
@@ -31,14 +39,15 @@ class LocalAppStorage implements AppStorage {
   }
 
   @override
-  Future<void> save(AppState state) async {
+  Future<void> save(AppState state, {String? userId}) async {
     final preferences = await SharedPreferences.getInstance();
-    await preferences.setString(_stateKey, jsonEncode(state.toJson()));
+    await preferences.setString(
+        _keyForUser(userId), jsonEncode(state.toJson()));
   }
 
   @override
-  Future<void> clear() async {
+  Future<void> clear({String? userId}) async {
     final preferences = await SharedPreferences.getInstance();
-    await preferences.remove(_stateKey);
+    await preferences.remove(_keyForUser(userId));
   }
 }

@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'remote_feed_comment.dart';
 import 'remote_feed_post.dart';
 
 class FeedPostLikeState {
@@ -23,10 +24,19 @@ abstract class FeedRepository {
     required String userId,
     required String imagePath,
     required String caption,
+    required String authorName,
     String? cloudType,
     String? cloudName,
     String? locationLabel,
     int? scoreTotal,
+    double cropX = 0,
+    double cropY = 0,
+  });
+
+  Future<RemoteFeedPost?> updateMyFeedPostText({
+    required String userId,
+    required String caption,
+    required String authorName,
   });
 
   Future<Map<String, FeedPostLikeState>> fetchFeedPostLikeStates({
@@ -38,6 +48,21 @@ abstract class FeedRepository {
     required String postId,
     required String userId,
     required bool liked,
+  });
+
+  Future<Map<String, int>> fetchFeedCommentCounts({
+    required List<String> postIds,
+  });
+
+  Future<List<RemoteFeedComment>> fetchFeedComments({
+    required String postId,
+  });
+
+  Future<RemoteFeedComment> createFeedComment({
+    required String postId,
+    required String userId,
+    required String authorName,
+    required String body,
   });
 
   Future<String> uploadFeedImage({

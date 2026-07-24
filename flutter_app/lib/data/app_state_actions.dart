@@ -21,7 +21,10 @@ AppState shareCaptureToFeed({
   required SkyCapture capture,
   required DateTime sharedAt,
   required String ownerId,
+  String authorName = '나',
   String? caption,
+  double cropX = 0,
+  double cropY = 0,
 }) {
   final ownerPosts = currentState.sharedFeedPosts
       .where((post) => post.ownerId == ownerId)
@@ -40,15 +43,41 @@ AppState shareCaptureToFeed({
           createdAt: sharedAt,
           caption: nextCaption,
           ownerId: ownerId,
+          authorName: authorName,
+          cropX: cropX,
+          cropY: cropY,
         )
       : existingPost.copyWith(
           sourceCaptureId: capture.id,
           createdAt: sharedAt,
           caption: nextCaption,
           ownerId: ownerId,
+          authorName: authorName,
+          cropX: cropX,
+          cropY: cropY,
         );
 
   return currentState.copyWith(
     sharedFeedPosts: [nextPost, ...otherPosts],
+  );
+}
+
+AppState updateSharedFeedPostText({
+  required AppState currentState,
+  required String ownerId,
+  required String caption,
+  String? authorName,
+}) {
+  return currentState.copyWith(
+    sharedFeedPosts: [
+      for (final post in currentState.sharedFeedPosts)
+        if (post.ownerId == ownerId)
+          post.copyWith(
+            caption: caption,
+            authorName: authorName,
+          )
+        else
+          post,
+    ],
   );
 }

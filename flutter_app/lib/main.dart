@@ -16,8 +16,12 @@ part 'screens/badges/achievement_list_screen.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await _supabaseAppService.initializeAnonymousAuth();
-  _appState.value = await _appStorage.load() ?? app_data.AppState.empty();
+  final authResult = await _supabaseAppService.initializeAuth();
+  _authSession.value = _AuthSessionSnapshot.fromResult(
+    authResult,
+    service: _supabaseAppService,
+  );
+  _appState.value = await _loadAppStateForAuthSession();
   runApp(const GroomDamgiApp());
 }
 
@@ -25,10 +29,22 @@ const _appStorage = LocalAppStorage();
 const _supabaseAppService = SupabaseAppService();
 const CloudAnalysisService _cloudAnalysisService = MockCloudAnalysisService();
 const bool _demoModeEnabled = false;
-const String _localCurrentUserId = 'local-current-user';
+const double _feedImageAspectRatio = 4 / 5;
 
-String get _currentUserId =>
-    _supabaseAppService.currentUserId ?? _localCurrentUserId;
+double _normalizedCropValue(double value) => value.clamp(-1.0, 1.0).toDouble();
+
+Alignment _feedCropAlignment(double cropX, double cropY) {
+  return Alignment(_normalizedCropValue(cropX), _normalizedCropValue(cropY));
+}
+
+String? get _currentUserId => _authSession.value.userId;
+
+bool get _isSignedIn => _authSession.value.isSignedIn;
+
+String _currentDisplayName({String fallback = '하늘'}) {
+  final displayName = _authSession.value.displayName?.trim();
+  return displayName == null || displayName.isEmpty ? fallback : displayName;
+}
 
 app_data.SupabaseFeedRepository? _remoteFeedRepository() {
   final client = _supabaseAppService.client;
@@ -38,11 +54,145 @@ app_data.SupabaseFeedRepository? _remoteFeedRepository() {
   return app_data.SupabaseFeedRepository(client: client);
 }
 
+app_data.SupabaseUserStateRepository? _remoteUserStateRepository() {
+  final client = _supabaseAppService.client;
+  if (client == null) {
+    return null;
+  }
+  return app_data.SupabaseUserStateRepository(client: client);
+}
+
 final ValueNotifier<app_data.AppState> _appState =
     ValueNotifier<app_data.AppState>(
   app_data.AppState.empty(),
 );
+final ValueNotifier<_AuthSessionSnapshot> _authSession =
+    ValueNotifier<_AuthSessionSnapshot>(
+  const _AuthSessionSnapshot(
+    status: SupabaseConnectionStatus.disabled,
+  ),
+);
 final ValueNotifier<int> _feedRefreshSignal = ValueNotifier<int>(0);
+
+class _AuthSessionSnapshot {
+  const _AuthSessionSnapshot({
+    required this.status,
+    this.userId,
+    this.email,
+    this.displayName,
+    this.message,
+  });
+
+  factory _AuthSessionSnapshot.fromResult(
+    SupabaseConnectionResult result, {
+    required SupabaseAppService service,
+  }) {
+    return _AuthSessionSnapshot(
+      status: result.status,
+      userId: service.currentUserId,
+      email: service.currentUserEmail,
+      displayName: service.currentUserDisplayName,
+      message: result.message,
+    );
+  }
+
+  final SupabaseConnectionStatus status;
+  final String? userId;
+  final String? email;
+  final String? displayName;
+  final String? message;
+
+  bool get isConfigured => status != SupabaseConnectionStatus.disabled;
+
+  bool get isSignedIn => userId != null && userId!.isNotEmpty;
+
+  bool get needsDisplayName => isSignedIn && displayName == null;
+}
+
+void _syncAuthSession([SupabaseConnectionResult? result]) {
+  _authSession.value = _AuthSessionSnapshot.fromResult(
+    result ??
+        SupabaseConnectionResult(
+          status: _supabaseAppService.isConfigured
+              ? SupabaseConnectionStatus.ready
+              : SupabaseConnectionStatus.disabled,
+        ),
+    service: _supabaseAppService,
+  );
+  _feedRefreshSignal.value += 1;
+}
+
+Future<app_data.AppState> _loadAppStateForAuthSession() async {
+  final userId = _currentUserId;
+  if (userId == null) {
+    return app_data.AppState.empty();
+  }
+
+  final repository = _remoteUserStateRepository();
+  if (repository != null) {
+    try {
+      final remoteState = await repository.fetchMyState(userId: userId);
+      if (remoteState != null) {
+        await _appStorage.save(remoteState, userId: userId);
+        return remoteState;
+      }
+      await _appStorage.clear(userId: userId);
+      return app_data.AppState.empty();
+    } catch (error, stackTrace) {
+      debugPrint('Supabase user app state fetch failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+    }
+  }
+
+  final cachedState = await _appStorage.load(userId: userId);
+  if (cachedState != null) {
+    await _persistCurrentUserAppState(cachedState);
+    return cachedState;
+  }
+
+  final legacyState = await _appStorage.load();
+  if (legacyState != null && _hasStoredAppStateData(legacyState)) {
+    await _appStorage.save(legacyState, userId: userId);
+    await _appStorage.clear();
+    await _persistCurrentUserAppState(legacyState);
+    return legacyState;
+  }
+
+  return app_data.AppState.empty();
+}
+
+Future<void> _reloadAppStateForAuthSession() async {
+  _appState.value = await _loadAppStateForAuthSession();
+}
+
+Future<void> _persistCurrentUserAppState(app_data.AppState state) async {
+  final userId = _currentUserId;
+  if (userId == null) {
+    return;
+  }
+
+  await _appStorage.save(state, userId: userId);
+  final repository = _remoteUserStateRepository();
+  if (repository == null) {
+    return;
+  }
+
+  try {
+    await repository.upsertMyState(
+      userId: userId,
+      state: state,
+    );
+  } catch (error, stackTrace) {
+    debugPrint('Supabase user app state save failed: $error');
+    debugPrintStack(stackTrace: stackTrace);
+  }
+}
+
+bool _hasStoredAppStateData(app_data.AppState state) {
+  return state.captures.isNotEmpty ||
+      state.badgeProgress.isNotEmpty ||
+      state.sharedFeedPosts.isNotEmpty;
+}
 
 DateTime _dateOnly(int year, int month, int day) => DateTime(year, month, day);
 
@@ -93,26 +243,30 @@ class _CloudHomeBackground extends StatelessWidget {
   }
 }
 
-Map<DateTime, _CalendarSkyData> _visibleCaptures(app_data.AppState state) {
-  final captures = <DateTime, _CalendarSkyData>{};
+Map<DateTime, List<_CalendarSkyData>> _visibleCaptures(
+  app_data.AppState state,
+) {
+  final captures = <DateTime, List<_CalendarSkyData>>{};
   final visibleCaptures = _visibleDomainCaptures(state).toList()
-    ..sort((a, b) => a.capturedAt.compareTo(b.capturedAt));
+    ..sort((a, b) => b.capturedAt.compareTo(a.capturedAt));
 
   for (final capture in visibleCaptures) {
     final cloudType = _legacyCloudType(capture.cloudType);
-    captures[_dateOnlyFrom(capture.capturedAt)] = _CalendarSkyData(
-      _legacySeedCaptureName(capture, cloudType),
-      capture.locationLabel,
-      capture.score.total,
-      _legacyColorForCloudType(cloudType),
-      _legacyDrawingForCloudType(cloudType),
-      cloudType: cloudType,
-      photoDataUrl: capture.photoDataUrl,
-      scoreDetail: capture.score,
-      confidence: capture.confidence,
-      description: capture.description,
-      similarShape: capture.similarShape,
-    );
+    final date = _dateOnlyFrom(capture.capturedAt);
+    captures.putIfAbsent(date, () => <_CalendarSkyData>[]).add(_CalendarSkyData(
+          _legacySeedCaptureName(capture, cloudType),
+          capture.locationLabel,
+          capture.score.total,
+          _legacyColorForCloudType(cloudType),
+          _legacyDrawingForCloudType(cloudType),
+          capturedAt: capture.capturedAt,
+          cloudType: cloudType,
+          photoDataUrl: capture.photoDataUrl,
+          scoreDetail: capture.score,
+          confidence: capture.confidence,
+          description: capture.description,
+          similarShape: capture.similarShape,
+        ));
   }
 
   return captures;
@@ -193,11 +347,16 @@ _DexDrawingType _legacyDrawingForCloudType(CloudType type) {
 
 enum _CaptureSaveResult {
   saved,
+  authRequired,
   captureFailed,
   invalidSkyPhoto,
 }
 
 Future<_CaptureSaveResult> _recordSkyCapture() async {
+  if (!_isSignedIn) {
+    return _CaptureSaveResult.authRequired;
+  }
+
   final String? photoDataUrl;
   try {
     photoDataUrl = await captureCameraFrame();
@@ -232,7 +391,7 @@ Future<_CaptureSaveResult> _recordSkyCapture() async {
     capture: capture,
   );
   _appState.value = nextState;
-  await _appStorage.save(nextState);
+  await _persistCurrentUserAppState(nextState);
   return _CaptureSaveResult.saved;
 }
 
@@ -257,16 +416,40 @@ MapEntry<DateTime, _CalendarSkyData>? _latestCaptureEntry(
     return null;
   }
 
-  final entries = captures.entries.toList()
-    ..sort((a, b) {
+  final entries = [
+    for (final entry in captures.entries)
+      if (entry.value.isNotEmpty)
+        MapEntry(entry.key, _representativeCalendarSkyData(entry.value)),
+  ]..sort((a, b) {
       final aHasPhoto = a.value.photoDataUrl != null;
       final bHasPhoto = b.value.photoDataUrl != null;
       if (aHasPhoto != bHasPhoto) {
         return aHasPhoto ? -1 : 1;
       }
-      return b.key.compareTo(a.key);
+      return b.value.capturedAt.compareTo(a.value.capturedAt);
     });
-  return entries.first;
+  return entries.isEmpty ? null : entries.first;
+}
+
+_CalendarSkyData _representativeCalendarSkyData(
+  List<_CalendarSkyData> captures,
+) {
+  return captures.reduce(
+    (a, b) => a.capturedAt.isAfter(b.capturedAt) ? a : b,
+  );
+}
+
+List<_CalendarSkyData> _sortedCalendarSkyData(
+  List<_CalendarSkyData> captures,
+) {
+  return [...captures]..sort((a, b) {
+      final aHasPhoto = a.photoDataUrl != null;
+      final bHasPhoto = b.photoDataUrl != null;
+      if (aHasPhoto != bHasPhoto) {
+        return aHasPhoto ? -1 : 1;
+      }
+      return b.capturedAt.compareTo(a.capturedAt);
+    });
 }
 
 app_data.SkyCapture? _latestVisiblePhotoCapture(app_data.AppState state) {
@@ -333,38 +516,53 @@ Future<bool> _shareCaptureToFeed(
   BuildContext context,
   app_data.SkyCapture capture,
   String caption,
+  double cropX,
+  double cropY,
 ) async {
+  final userId = _currentUserId;
+  if (userId == null) {
+    _openAuthScreen(context);
+    return false;
+  }
+
   final imagePayload = _feedImageUploadPayload(capture.photoDataUrl);
   if (imagePayload == null) {
     _showFeedShareFailedNotice(context, message: '공유할 사진을 다시 확인해 주세요.');
     return false;
   }
 
-  final userId = _currentUserId;
   final trimmedCaption = caption.trim();
   final nextCaption =
       trimmedCaption.isEmpty ? '마음에 남은 하늘을 피드에 남겼어요.' : trimmedCaption;
+  final authorName = _currentDisplayName();
   final currentState = _appState.value;
-  var wasEditing = _localFeedPost(currentState) != null;
+  final repository = _remoteFeedRepository();
 
   try {
+    final wasEditing = repository == null
+        ? _localFeedPost(currentState) != null
+        : await _syncCaptureToRemoteFeed(
+            capture: capture,
+            imagePayload: imagePayload,
+            userId: userId,
+            authorName: authorName,
+            caption: nextCaption,
+            cropX: cropX,
+            cropY: cropY,
+            wasEditing: _localFeedPost(currentState) != null,
+          );
     final nextState = app_data.shareCaptureToFeed(
       currentState: currentState,
       capture: capture,
       sharedAt: DateTime.now(),
       ownerId: userId,
+      authorName: authorName,
       caption: nextCaption,
+      cropX: cropX,
+      cropY: cropY,
     );
-    await _appStorage.save(nextState);
     _appState.value = nextState;
-    wasEditing = await _syncCaptureToRemoteFeed(
-          capture: capture,
-          imagePayload: imagePayload,
-          userId: userId,
-          caption: nextCaption,
-          wasEditing: wasEditing,
-        ) ||
-        wasEditing;
+    await _persistCurrentUserAppState(nextState);
 
     if (!context.mounted) {
       return true;
@@ -372,7 +570,82 @@ Future<bool> _shareCaptureToFeed(
     _feedRefreshSignal.value += 1;
     _showFeedSharedNotice(context, editing: wasEditing);
     return true;
-  } catch (_) {
+  } catch (error, stackTrace) {
+    debugPrint('Feed share failed: $error');
+    debugPrintStack(stackTrace: stackTrace);
+    if (!context.mounted) {
+      return false;
+    }
+    _showFeedShareFailedNotice(context);
+    return false;
+  }
+}
+
+Future<bool> _updateFeedPostTextOnly(
+  BuildContext context,
+  _FeedItemData item,
+  String caption,
+) async {
+  final userId = _currentUserId;
+  if (userId == null) {
+    _openAuthScreen(context);
+    return false;
+  }
+
+  if (item.ownerId != userId) {
+    _showFeedShareFailedNotice(context);
+    return false;
+  }
+
+  final trimmedCaption = caption.trim();
+  final nextCaption =
+      trimmedCaption.isEmpty ? '마음에 남은 하늘을 피드에 남겼어요.' : trimmedCaption;
+  final authorName = _currentDisplayName();
+  final currentState = _appState.value;
+  final hasLocalPost = _localFeedPost(currentState) != null;
+  final repository = _remoteFeedRepository();
+
+  try {
+    if (repository == null) {
+      if (!hasLocalPost) {
+        _showFeedShareFailedNotice(context);
+        return false;
+      }
+    } else {
+      final updatedPost = await repository.updateMyFeedPostText(
+        userId: userId,
+        caption: nextCaption,
+        authorName: authorName,
+      );
+      if (updatedPost == null) {
+        if (!context.mounted) {
+          return false;
+        }
+        _showFeedShareFailedNotice(context);
+        return false;
+      }
+    }
+
+    if (hasLocalPost) {
+      final nextState = app_data.updateSharedFeedPostText(
+        currentState: currentState,
+        ownerId: userId,
+        caption: nextCaption,
+        authorName: authorName,
+      );
+      _appState.value = nextState;
+      await _persistCurrentUserAppState(nextState);
+    }
+
+    if (!context.mounted) {
+      return true;
+    }
+    _feedRefreshSignal.value += 1;
+    _showFeedSharedNotice(context, editing: true);
+    return true;
+  } catch (error, stackTrace) {
+    debugPrint('Feed text update failed: $error');
+    debugPrintStack(stackTrace: stackTrace);
     if (!context.mounted) {
       return false;
     }
@@ -385,7 +658,10 @@ Future<bool> _syncCaptureToRemoteFeed({
   required app_data.SkyCapture capture,
   required _FeedImageUploadPayload imagePayload,
   required String userId,
+  required String authorName,
   required String caption,
+  required double cropX,
+  required double cropY,
   required bool wasEditing,
 }) async {
   final repository = _remoteFeedRepository();
@@ -393,50 +669,61 @@ Future<bool> _syncCaptureToRemoteFeed({
     return wasEditing;
   }
 
-  try {
-    final remoteWasEditing =
-        await repository.fetchMyFeedPost(userId: userId) != null;
-    final imagePath = await repository.uploadFeedImage(
-      userId: userId,
-      fileName: 'feed_${capture.id}.${imagePayload.extension}',
-      bytes: imagePayload.bytes,
-      contentType: imagePayload.contentType,
-    );
-    await repository.upsertMyFeedPost(
-      userId: userId,
-      imagePath: imagePath,
-      caption: caption,
-      cloudType: _snakeCase(capture.cloudType.name),
-      cloudName: capture.cloudName,
-      locationLabel: capture.locationLabel,
-      scoreTotal: capture.score.total,
-    );
-    return remoteWasEditing;
-  } catch (error, stackTrace) {
-    debugPrint('Supabase feed sync failed: $error');
-    debugPrintStack(stackTrace: stackTrace);
-    return wasEditing;
-  }
+  final remoteWasEditing =
+      await repository.fetchMyFeedPost(userId: userId) != null;
+  final imagePath = await repository.uploadFeedImage(
+    userId: userId,
+    fileName: 'feed_${capture.id}.${imagePayload.extension}',
+    bytes: imagePayload.bytes,
+    contentType: imagePayload.contentType,
+  );
+  await repository.upsertMyFeedPost(
+    userId: userId,
+    imagePath: imagePath,
+    caption: caption,
+    authorName: authorName,
+    cloudType: _snakeCase(capture.cloudType.name),
+    cloudName: capture.cloudName,
+    locationLabel: capture.locationLabel,
+    scoreTotal: capture.score.total,
+    cropX: cropX,
+    cropY: cropY,
+  );
+  return remoteWasEditing || wasEditing;
 }
 
 void _openFeedComposeSheet(
   BuildContext context, {
   app_data.SkyCapture? initialCapture,
+  _FeedItemData? editingItem,
   String initialCaption = '',
   bool editing = false,
   Future<void> Function()? onShared,
 }) {
+  if (!_requireSignedIn(context)) {
+    return;
+  }
+
   final state = _appState.value;
   final captures = _shareablePhotoCaptures(state);
-  if (captures.isEmpty) {
+  if (captures.isEmpty && !editing) {
     _showNoShareableCaptureNotice(context);
     return;
   }
 
-  final selectedInitial = initialCapture != null &&
-          captures.any((capture) => capture.id == initialCapture.id)
-      ? initialCapture
-      : captures.first;
+  final selectedInitial = editing
+      ? null
+      : initialCapture != null &&
+              captures.any((capture) => capture.id == initialCapture.id)
+          ? initialCapture
+          : captures.isEmpty
+              ? null
+              : captures.first;
+
+  if (selectedInitial == null && editingItem == null) {
+    _showNoShareableCaptureNotice(context);
+    return;
+  }
 
   showModalBottomSheet<void>(
     context: context,
@@ -444,18 +731,45 @@ void _openFeedComposeSheet(
     useSafeArea: true,
     backgroundColor: Colors.transparent,
     builder: (sheetContext) {
-      return _FeedComposeSheet(
-        captures: captures,
-        initialCapture: selectedInitial,
-        initialCaption: initialCaption,
-        editing: editing,
-        onShare: (capture, caption) async {
-          Navigator.of(sheetContext).pop();
-          final shared = await _shareCaptureToFeed(context, capture, caption);
-          if (shared && onShared != null) {
-            await onShared();
-          }
-        },
+      final bottomInset = MediaQuery.viewInsetsOf(sheetContext).bottom;
+      return AnimatedPadding(
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOut,
+        padding: EdgeInsets.only(bottom: bottomInset),
+        child: DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.86,
+          minChildSize: 0.28,
+          maxChildSize: 0.86,
+          builder: (context, scrollController) {
+            return _FeedComposeSheet(
+              scrollController: scrollController,
+              captures: captures,
+              initialCapture: selectedInitial,
+              editingItem: editingItem,
+              initialCaption: initialCaption,
+              editing: editing,
+              onShare: (capture, caption, cropX, cropY) async {
+                Navigator.of(sheetContext).pop();
+                final shared = capture == null && editingItem != null
+                    ? await _updateFeedPostTextOnly(
+                        context, editingItem, caption)
+                    : capture == null
+                        ? false
+                        : await _shareCaptureToFeed(
+                            context,
+                            capture,
+                            caption,
+                            cropX,
+                            cropY,
+                          );
+                if (shared && onShared != null) {
+                  await onShared();
+                }
+              },
+            );
+          },
+        ),
       );
     },
   );
@@ -471,6 +785,73 @@ class _FeedImageUploadPayload {
   final Uint8List bytes;
   final String contentType;
   final String extension;
+}
+
+class _SkyPhotoImage extends StatelessWidget {
+  const _SkyPhotoImage({
+    required this.source,
+    required this.fallback,
+    this.fit = BoxFit.cover,
+    this.alignment = Alignment.center,
+    this.filterQuality = FilterQuality.medium,
+  });
+
+  final String? source;
+  final Widget fallback;
+  final BoxFit fit;
+  final Alignment alignment;
+  final FilterQuality filterQuality;
+
+  @override
+  Widget build(BuildContext context) {
+    final value = source?.trim();
+    if (value == null || value.isEmpty) {
+      return fallback;
+    }
+
+    final bytes = _decodeDataImageBytes(value);
+    if (bytes != null) {
+      return Image.memory(
+        bytes,
+        fit: fit,
+        alignment: alignment,
+        filterQuality: filterQuality,
+        errorBuilder: (context, error, stackTrace) => fallback,
+      );
+    }
+
+    final uri = Uri.tryParse(value);
+    final scheme = uri?.scheme.toLowerCase();
+    if (scheme == 'http' || scheme == 'https') {
+      return Image.network(
+        value,
+        fit: fit,
+        alignment: alignment,
+        filterQuality: filterQuality,
+        errorBuilder: (context, error, stackTrace) => fallback,
+      );
+    }
+
+    return fallback;
+  }
+}
+
+Uint8List? _decodeDataImageBytes(String value) {
+  final match = RegExp(
+    r'^data:image/[^;]+;base64,(.*)$',
+    caseSensitive: false,
+    dotAll: true,
+  ).firstMatch(value.trim());
+  if (match == null) {
+    return null;
+  }
+
+  try {
+    final bytes = base64Decode(match.group(1)?.trim() ?? '');
+    return bytes.isEmpty ? null : bytes;
+  } catch (_) {
+    return null;
+  }
 }
 
 _FeedImageUploadPayload? _feedImageUploadPayload(String? photoDataUrl) {
@@ -947,10 +1328,16 @@ void _openMainTab(BuildContext context, _MainTab tab) {
 }
 
 void _openCamera(BuildContext context) {
+  if (!_requireSignedIn(context)) {
+    return;
+  }
   _pushCamera(context, CameraEntryPoint.mainTab);
 }
 
 void _pushCamera(BuildContext context, CameraEntryPoint entryPoint) {
+  if (!_requireSignedIn(context)) {
+    return;
+  }
   if (_isCameraRouteOpen) {
     return;
   }
@@ -1044,6 +1431,20 @@ PageRouteBuilder<void> _softPageRoute(Widget screen) {
   );
 }
 
+bool _requireSignedIn(BuildContext context) {
+  if (_isSignedIn) {
+    return true;
+  }
+  _openAuthScreen(context);
+  return false;
+}
+
+void _openAuthScreen(BuildContext context) {
+  Navigator.of(context).push(
+    _softPageRoute(const AuthScreen()),
+  );
+}
+
 class _MainShellScreen extends StatefulWidget {
   const _MainShellScreen({
     this.initialTab = _MainTab.dex,
@@ -1061,6 +1462,14 @@ class _MainShellScreenState extends State<_MainShellScreen> {
     super.initState();
     _mainShellMounted = true;
     _activeMainTab.value = widget.initialTab;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_authSession.value.needsDisplayName) {
+        return;
+      }
+      Navigator.of(context).push(
+        _softPageRoute(const DisplayNameScreen(requiredSetup: true)),
+      );
+    });
   }
 
   @override
@@ -1084,6 +1493,530 @@ class _MainShellScreenState extends State<_MainShellScreen> {
           ],
         );
       },
+    );
+  }
+}
+
+class AuthScreen extends StatefulWidget {
+  const AuthScreen({super.key});
+
+  @override
+  State<AuthScreen> createState() => _AuthScreenState();
+}
+
+class _AuthScreenState extends State<AuthScreen> {
+  final TextEditingController _emailController = TextEditingController();
+  final TextEditingController _passwordController = TextEditingController();
+  bool _signingUp = false;
+  bool _busy = false;
+  String? _message;
+
+  @override
+  void dispose() {
+    _emailController.dispose();
+    _passwordController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final email = _emailController.text.trim();
+    final password = _passwordController.text;
+    final signingUp = _signingUp;
+    if (email.isEmpty || password.length < 6) {
+      setState(() {
+        _message = '이메일과 6자 이상 비밀번호를 입력해 주세요.';
+      });
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _message = null;
+    });
+
+    final result = signingUp
+        ? await _supabaseAppService.signUpWithPassword(
+            email: email,
+            password: password,
+          )
+        : await _supabaseAppService.signInWithPassword(
+            email: email,
+            password: password,
+          );
+    _syncAuthSession(result);
+    if (_isSignedIn) {
+      await _reloadAppStateForAuthSession();
+    }
+
+    if (!mounted) {
+      return;
+    }
+
+    setState(() {
+      _busy = false;
+    });
+
+    if (result.status == SupabaseConnectionStatus.ready && _isSignedIn) {
+      if (_authSession.value.needsDisplayName) {
+        Navigator.of(context).pushReplacement(
+          _softPageRoute(const DisplayNameScreen(requiredSetup: true)),
+        );
+      } else {
+        Navigator.of(context).pop();
+      }
+      return;
+    }
+
+    setState(() {
+      if (result.status == SupabaseConnectionStatus.disabled) {
+        _message = 'Supabase 설정이 없어 로그인할 수 없어요.';
+        return;
+      }
+      if (signingUp && result.status == SupabaseConnectionStatus.ready) {
+        _signingUp = false;
+        _message = '확인 메일을 보냈어요. 메일함에서 인증을 완료한 뒤 로그인해 주세요.';
+        return;
+      }
+      if (signingUp) {
+        _message = result.message ?? '회원가입하지 못했어요. 이메일과 비밀번호를 확인해 주세요.';
+        return;
+      }
+      _message = '로그인하지 못했어요. 이메일 인증 전이라면 메일함을 먼저 확인해 주세요.';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final title = _signingUp ? '회원가입' : '로그인';
+    final description = _signingUp
+        ? '가입 후 받은 확인 메일을 눌러야 로그인할 수 있어요.'
+        : '로그인하면 구름을 수집하고 배지를 얻을 수 있어요.';
+    return Scaffold(
+      backgroundColor: CloudColors.background,
+      body: Stack(
+        children: [
+          const Positioned.fill(child: SkyBackdrop()),
+          SafeArea(
+            child: Center(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(22, 20, 22, 24),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxWidth: CloudLayout.maxContentWidth,
+                  ),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(22),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.88),
+                      borderRadius: BorderRadius.circular(28),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.92),
+                      ),
+                      boxShadow: CloudShadow.card,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            _FeedBackButton(
+                              onTap: () => Navigator.of(context).pop(),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Text(
+                                title,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleLarge
+                                    ?.copyWith(
+                                      color: CloudColors.textPrimary,
+                                      fontSize: 26,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: 0,
+                                    ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          description,
+                          style:
+                              Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                    color: CloudColors.textSecondary,
+                                    fontSize: 13,
+                                    height: 1.45,
+                                    letterSpacing: 0,
+                                  ),
+                        ),
+                        const SizedBox(height: 22),
+                        TextField(
+                          controller: _emailController,
+                          keyboardType: TextInputType.emailAddress,
+                          textInputAction: TextInputAction.next,
+                          decoration: const InputDecoration(
+                            labelText: '이메일',
+                            prefixIcon: Icon(Icons.mail_outline_rounded),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _passwordController,
+                          obscureText: true,
+                          textInputAction: TextInputAction.done,
+                          onSubmitted: (_) {
+                            if (!_busy) {
+                              _submit();
+                            }
+                          },
+                          decoration: const InputDecoration(
+                            labelText: '비밀번호',
+                            prefixIcon: Icon(Icons.lock_outline_rounded),
+                          ),
+                        ),
+                        if (_message != null) ...[
+                          const SizedBox(height: 12),
+                          Text(
+                            _message!,
+                            style:
+                                Theme.of(context).textTheme.bodySmall?.copyWith(
+                                      color: CloudColors.textSecondary,
+                                      fontSize: 12,
+                                      height: 1.4,
+                                      letterSpacing: 0,
+                                    ),
+                          ),
+                        ],
+                        const SizedBox(height: 20),
+                        SizedBox(
+                          width: double.infinity,
+                          child: FilledButton.icon(
+                            onPressed: _busy ? null : _submit,
+                            icon: _busy
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : Icon(_signingUp
+                                    ? Icons.person_add_alt_rounded
+                                    : Icons.login_rounded),
+                            label: Text(_busy ? '처리 중' : title),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          width: double.infinity,
+                          child: TextButton(
+                            onPressed: _busy
+                                ? null
+                                : () {
+                                    setState(() {
+                                      _signingUp = !_signingUp;
+                                      _message = null;
+                                    });
+                                  },
+                            child: Text(
+                              _signingUp ? '이미 계정이 있어요' : '계정이 없으면 회원가입',
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AuthPromptCard extends StatelessWidget {
+  const _AuthPromptCard({
+    required this.title,
+    required this.description,
+  });
+
+  final String title;
+  final String description;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.78),
+        borderRadius: BorderRadius.circular(CloudRadius.card),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.9)),
+        boxShadow: CloudShadow.card,
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 44,
+            height: 44,
+            decoration: BoxDecoration(
+              color: CloudColors.accent.withValues(alpha: 0.12),
+              shape: BoxShape.circle,
+            ),
+            child: const Icon(
+              Icons.lock_open_rounded,
+              color: CloudColors.accent,
+              size: 22,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                        color: CloudColors.textPrimary,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0,
+                      ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  description,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: CloudColors.textSecondary,
+                        fontSize: 12,
+                        height: 1.35,
+                        letterSpacing: 0,
+                      ),
+                ),
+              ],
+            ),
+          ),
+          TextButton(
+            onPressed: () => _openAuthScreen(context),
+            child: const Text('로그인'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class DisplayNameScreen extends StatefulWidget {
+  const DisplayNameScreen({
+    super.key,
+    required this.requiredSetup,
+  });
+
+  final bool requiredSetup;
+
+  @override
+  State<DisplayNameScreen> createState() => _DisplayNameScreenState();
+}
+
+class _DisplayNameScreenState extends State<DisplayNameScreen> {
+  late final TextEditingController _nameController;
+  bool _busy = false;
+  bool _allowPop = false;
+  String? _message;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameController = TextEditingController(
+      text: _authSession.value.displayName ?? '',
+    );
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    final name = _nameController.text.trim();
+    if (name.length < 2 || name.length > 12) {
+      setState(() {
+        _message = '이름은 2자 이상 12자 이하로 입력해 주세요.';
+      });
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _message = null;
+    });
+
+    final result = await _supabaseAppService.updateDisplayName(name);
+    _syncAuthSession(result);
+
+    if (!mounted) {
+      return;
+    }
+
+    if (result.status == SupabaseConnectionStatus.ready &&
+        !_authSession.value.needsDisplayName) {
+      setState(() {
+        _allowPop = true;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          Navigator.of(context).pop();
+        }
+      });
+      return;
+    }
+
+    setState(() {
+      _busy = false;
+      _message = result.status == SupabaseConnectionStatus.disabled
+          ? 'Supabase 설정이 없어 이름을 저장할 수 없어요.'
+          : result.message ?? '이름을 저장하지 못했어요. 잠시 후 다시 시도해 주세요.';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final title = widget.requiredSetup ? '이름을 정해 주세요' : '이름 수정';
+    final buttonLabel = widget.requiredSetup ? '시작하기' : '저장하기';
+
+    return PopScope(
+      canPop: !widget.requiredSetup || _allowPop,
+      child: Scaffold(
+        backgroundColor: CloudColors.background,
+        body: Stack(
+          children: [
+            const Positioned.fill(child: SkyBackdrop()),
+            SafeArea(
+              child: Center(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(22, 20, 22, 24),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      maxWidth: CloudLayout.maxContentWidth,
+                    ),
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(22),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.88),
+                        borderRadius: BorderRadius.circular(28),
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.92),
+                        ),
+                        boxShadow: CloudShadow.card,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Row(
+                            children: [
+                              if (!widget.requiredSetup) ...[
+                                _FeedBackButton(
+                                  onTap: () => Navigator.of(context).pop(),
+                                ),
+                                const SizedBox(width: 12),
+                              ],
+                              Expanded(
+                                child: Text(
+                                  title,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .titleLarge
+                                      ?.copyWith(
+                                        color: CloudColors.textPrimary,
+                                        fontSize: 26,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: 0,
+                                      ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            '내 하늘과 피드에 표시될 이름이에요.',
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodyMedium
+                                ?.copyWith(
+                                  color: CloudColors.textSecondary,
+                                  fontSize: 13,
+                                  height: 1.45,
+                                  letterSpacing: 0,
+                                ),
+                          ),
+                          const SizedBox(height: 22),
+                          TextField(
+                            controller: _nameController,
+                            maxLength: 12,
+                            textInputAction: TextInputAction.done,
+                            onSubmitted: (_) {
+                              if (!_busy) {
+                                _save();
+                              }
+                            },
+                            decoration: const InputDecoration(
+                              labelText: '이름',
+                              prefixIcon: Icon(Icons.badge_outlined),
+                              counterText: '',
+                            ),
+                          ),
+                          if (_message != null) ...[
+                            const SizedBox(height: 12),
+                            Text(
+                              _message!,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .bodySmall
+                                  ?.copyWith(
+                                    color: CloudColors.textSecondary,
+                                    fontSize: 12,
+                                    height: 1.4,
+                                    letterSpacing: 0,
+                                  ),
+                            ),
+                          ],
+                          const SizedBox(height: 20),
+                          SizedBox(
+                            width: double.infinity,
+                            child: FilledButton.icon(
+                              onPressed: _busy ? null : _save,
+                              icon: _busy
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: Colors.white,
+                                      ),
+                                    )
+                                  : const Icon(Icons.check_rounded),
+                              label: Text(_busy ? '저장 중' : buttonLabel),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -1156,6 +2089,8 @@ class CameraCaptureScreen extends StatelessWidget {
                           switch (result) {
                             case _CaptureSaveResult.saved:
                               _completeCameraCapture(context, entryPoint);
+                            case _CaptureSaveResult.authRequired:
+                              _openAuthScreen(context);
                             case _CaptureSaveResult.captureFailed:
                               _showCaptureFailedNotice(context);
                             case _CaptureSaveResult.invalidSkyPhoto:
@@ -1230,6 +2165,28 @@ void _showFeedLikeFailedNotice(BuildContext context) {
     ..showSnackBar(
       const SnackBar(
         content: Text('하트를 반영하지 못했어요. 잠시 후 다시 시도해 주세요.'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+}
+
+void _showFeedCommentFailedNotice(BuildContext context) {
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      const SnackBar(
+        content: Text('댓글을 반영하지 못했어요. 잠시 후 다시 시도해 주세요.'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+}
+
+void _showFeedCommentUnavailableNotice(BuildContext context) {
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      const SnackBar(
+        content: Text('댓글 기능은 피드 연결 후 사용할 수 있어요.'),
         duration: Duration(seconds: 2),
       ),
     );
@@ -1329,120 +2286,127 @@ class _CloudDexScreenState extends State<CloudDexScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<app_data.AppState>(
-      valueListenable: _appState,
-      builder: (context, appState, _) {
-        final sections = _buildAtlasSections(appState);
-        final section = sections[_selectedIndex];
+    return ValueListenableBuilder<_AuthSessionSnapshot>(
+      valueListenable: _authSession,
+      builder: (context, auth, _) {
+        return ValueListenableBuilder<app_data.AppState>(
+          valueListenable: _appState,
+          builder: (context, appState, _) {
+            final visibleState =
+                auth.isSignedIn ? appState : app_data.AppState.empty();
+            final sections = _buildAtlasSections(visibleState);
+            final section = sections[_selectedIndex];
 
-        return Scaffold(
-          backgroundColor: CloudColors.background,
-          body: Stack(
-            children: [
-              CustomScrollView(
-                slivers: [
-                  SliverToBoxAdapter(
-                    child: _CloudDexHeader(
-                      totalCount: _collectedCloudCount(appState),
-                      totalGoal: _atlasGoalCount(sections),
-                    ),
-                  ),
-                  SliverToBoxAdapter(
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                            maxWidth: CloudLayout.maxContentWidth),
-                        child: SizedBox(
-                          width: double.infinity,
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(
-                                CloudLayout.screenPadding,
-                                CloudLayout.pageTopGap,
-                                CloudLayout.screenPadding,
-                                0),
-                            child: _CloudDexCategoryTabs(
-                              sections: sections,
-                              selectedIndex: _selectedIndex,
-                              onSelected: (index) {
-                                setState(() => _selectedIndex = index);
-                              },
-                            ),
-                          ),
+            return Scaffold(
+              backgroundColor: CloudColors.background,
+              body: Stack(
+                children: [
+                  CustomScrollView(
+                    slivers: [
+                      SliverToBoxAdapter(
+                        child: _CloudDexHeader(
+                          totalCount: _collectedCloudCount(visibleState),
+                          totalGoal: _atlasGoalCount(sections),
                         ),
                       ),
-                    ),
-                  ),
-                  SliverToBoxAdapter(
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                            maxWidth: CloudLayout.maxContentWidth),
-                        child: SizedBox(
-                          width: double.infinity,
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(
-                                CloudLayout.screenPadding,
-                                14,
-                                CloudLayout.screenPadding,
-                                10),
-                            child: Text(
-                              '${section.title.replaceAll(' 도감', '')} · ${section.count}종 발견',
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .bodyMedium
-                                  ?.copyWith(
-                                    color: HomeScreen._rose,
-                                    fontSize: 14,
-                                    letterSpacing: 0,
-                                  ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  SliverToBoxAdapter(
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                            maxWidth: CloudLayout.maxContentWidth),
-                        child: SizedBox(
-                          width: double.infinity,
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(
-                                CloudLayout.screenPadding,
-                                0,
-                                CloudLayout.screenPadding,
-                                CloudLayout.bottomNavClearance),
-                            child: GridView.builder(
-                              shrinkWrap: true,
-                              physics: const NeverScrollableScrollPhysics(),
-                              gridDelegate:
-                                  const SliverGridDelegateWithMaxCrossAxisExtent(
-                                maxCrossAxisExtent: 136,
-                                mainAxisExtent: 148,
-                                mainAxisSpacing: 14,
-                                crossAxisSpacing: 12,
+                      SliverToBoxAdapter(
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                                maxWidth: CloudLayout.maxContentWidth),
+                            child: SizedBox(
+                              width: double.infinity,
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                    CloudLayout.screenPadding,
+                                    CloudLayout.pageTopGap,
+                                    CloudLayout.screenPadding,
+                                    0),
+                                child: _CloudDexCategoryTabs(
+                                  sections: sections,
+                                  selectedIndex: _selectedIndex,
+                                  onSelected: (index) {
+                                    setState(() => _selectedIndex = index);
+                                  },
+                                ),
                               ),
-                              itemCount: section.items.length,
-                              itemBuilder: (context, index) {
-                                return _CloudDexCard(
-                                    data: section.items[index]);
-                              },
                             ),
                           ),
                         ),
                       ),
-                    ),
+                      SliverToBoxAdapter(
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                                maxWidth: CloudLayout.maxContentWidth),
+                            child: SizedBox(
+                              width: double.infinity,
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                    CloudLayout.screenPadding,
+                                    14,
+                                    CloudLayout.screenPadding,
+                                    10),
+                                child: Text(
+                                  '${section.title.replaceAll(' 도감', '')} · ${section.count}종 발견',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodyMedium
+                                      ?.copyWith(
+                                        color: HomeScreen._rose,
+                                        fontSize: 14,
+                                        letterSpacing: 0,
+                                      ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      SliverToBoxAdapter(
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                                maxWidth: CloudLayout.maxContentWidth),
+                            child: SizedBox(
+                              width: double.infinity,
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                    CloudLayout.screenPadding,
+                                    0,
+                                    CloudLayout.screenPadding,
+                                    CloudLayout.bottomNavClearance),
+                                child: GridView.builder(
+                                  shrinkWrap: true,
+                                  physics: const NeverScrollableScrollPhysics(),
+                                  gridDelegate:
+                                      const SliverGridDelegateWithMaxCrossAxisExtent(
+                                    maxCrossAxisExtent: 136,
+                                    mainAxisExtent: 148,
+                                    mainAxisSpacing: 14,
+                                    crossAxisSpacing: 12,
+                                  ),
+                                  itemCount: section.items.length,
+                                  itemBuilder: (context, index) {
+                                    return _CloudDexCard(
+                                        data: section.items[index]);
+                                  },
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const Align(
+                    alignment: Alignment.bottomCenter,
+                    child: _MainBottomNav(activeTab: _MainTab.dex),
                   ),
                 ],
               ),
-              const Align(
-                alignment: Alignment.bottomCenter,
-                child: _MainBottomNav(activeTab: _MainTab.dex),
-              ),
-            ],
-          ),
+            );
+          },
         );
       },
     );
@@ -2225,10 +3189,10 @@ class _CapturedMomentTile extends StatelessWidget {
     return Stack(
       fit: StackFit.expand,
       children: [
-        Image.network(
-          url,
+        _SkyPhotoImage(
+          source: url,
           fit: BoxFit.cover,
-          errorBuilder: (context, error, stackTrace) => fallback,
+          fallback: fallback,
         ),
         DecoratedBox(
           decoration: BoxDecoration(
@@ -2350,19 +3314,20 @@ class _CloudMomentGallerySheet extends StatelessWidget {
                 ),
                 itemCount: photoUrls.length,
                 itemBuilder: (context, index) {
+                  final fallback = CustomPaint(
+                    painter: _CapturedMomentPainter(
+                      type: data.drawingType,
+                      color: _momentColor(data.color, index),
+                      index: index,
+                    ),
+                    child: const SizedBox.expand(),
+                  );
                   return ClipRRect(
                     borderRadius: BorderRadius.circular(18),
-                    child: Image.network(
-                      photoUrls[index],
-                      fit: BoxFit.cover,
-                      errorBuilder: (context, error, stackTrace) => CustomPaint(
-                        painter: _CapturedMomentPainter(
-                          type: data.drawingType,
-                          color: _momentColor(data.color, index),
-                          index: index,
-                        ),
-                        child: const SizedBox.expand(),
-                      ),
+                    child: _SkyPhotoImage(
+                      source: photoUrls[index],
+                      fit: BoxFit.contain,
+                      fallback: fallback,
                     ),
                   );
                 },
@@ -2774,85 +3739,117 @@ class _TimelapseScreenState extends State<TimelapseScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<app_data.AppState>(
-      valueListenable: _appState,
-      builder: (context, appState, _) {
-        final sections = _timelapseSectionsForState(appState, _todayDate());
-        final selectedIndex = _selectedIndex.clamp(0, sections.length - 1);
-        final section = sections[selectedIndex];
+    return ValueListenableBuilder<_AuthSessionSnapshot>(
+      valueListenable: _authSession,
+      builder: (context, auth, _) {
+        return ValueListenableBuilder<app_data.AppState>(
+          valueListenable: _appState,
+          builder: (context, appState, _) {
+            final visibleState =
+                auth.isSignedIn ? appState : app_data.AppState.empty();
+            final sections =
+                _timelapseSectionsForState(visibleState, _todayDate());
+            final selectedIndex = _selectedIndex.clamp(0, sections.length - 1);
+            final section = sections[selectedIndex];
 
-        return Scaffold(
-          backgroundColor: CloudColors.background,
-          body: Stack(
-            children: [
-              CustomScrollView(
-                slivers: [
-                  SliverToBoxAdapter(
-                    child: _TimelapseHeader(
-                      section: section,
-                    ),
-                  ),
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(0, 16, 0, 0),
-                      child: Center(
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(
-                              maxWidth: CloudLayout.maxContentWidth),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: CloudLayout.screenPadding),
-                            child: _TimelapseTabs(
-                              sections: sections,
-                              selectedIndex: selectedIndex,
-                              onSelected: (index) {
-                                setState(() => _selectedIndex = index);
-                              },
-                            ),
-                          ),
+            return Scaffold(
+              backgroundColor: CloudColors.background,
+              body: Stack(
+                children: [
+                  CustomScrollView(
+                    slivers: [
+                      SliverToBoxAdapter(
+                        child: _TimelapseHeader(
+                          section: section,
                         ),
                       ),
-                    ),
-                  ),
-                  SliverToBoxAdapter(
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                            maxWidth: CloudLayout.maxContentWidth),
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(
+                      if (!auth.isSignedIn)
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(
                               CloudLayout.screenPadding,
                               CloudLayout.pageTopGap,
                               CloudLayout.screenPadding,
-                              CloudLayout.bottomNavClearance),
-                          child: section.items.isNotEmpty
-                              ? Column(
-                                  children: [
-                                    for (var i = 0;
-                                        i < section.items.length;
-                                        i++) ...[
-                                      _TimelapseCard(item: section.items[i]),
-                                      if (i != section.items.length - 1)
-                                        const SizedBox(height: 14),
-                                    ],
-                                  ],
-                                )
-                              : _TimelapseEmptyState(
-                                  title: section.emptyTitle,
-                                  description: section.emptyDescription,
+                              CloudLayout.bottomNavClearance,
+                            ),
+                            child: Center(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                    maxWidth: CloudLayout.maxContentWidth),
+                                child: const _AuthPromptCard(
+                                  title: '로그인하면 타임랩스가 열려요',
+                                  description: '촬영 기록을 남기면 시간별 하늘 변화가 여기에 쌓여요.',
                                 ),
+                              ),
+                            ),
+                          ),
                         ),
-                      ),
-                    ),
+                      if (auth.isSignedIn) ...[
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(0, 16, 0, 0),
+                            child: Center(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                    maxWidth: CloudLayout.maxContentWidth),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: CloudLayout.screenPadding),
+                                  child: _TimelapseTabs(
+                                    sections: sections,
+                                    selectedIndex: selectedIndex,
+                                    onSelected: (index) {
+                                      setState(() => _selectedIndex = index);
+                                    },
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        SliverToBoxAdapter(
+                          child: Center(
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                  maxWidth: CloudLayout.maxContentWidth),
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                    CloudLayout.screenPadding,
+                                    CloudLayout.pageTopGap,
+                                    CloudLayout.screenPadding,
+                                    CloudLayout.bottomNavClearance),
+                                child: section.items.isNotEmpty
+                                    ? Column(
+                                        children: [
+                                          for (var i = 0;
+                                              i < section.items.length;
+                                              i++) ...[
+                                            _TimelapseCard(
+                                                item: section.items[i]),
+                                            if (i != section.items.length - 1)
+                                              const SizedBox(height: 14),
+                                          ],
+                                        ],
+                                      )
+                                    : _TimelapseEmptyState(
+                                        title: section.emptyTitle,
+                                        description: section.emptyDescription,
+                                      ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  const Align(
+                    alignment: Alignment.bottomCenter,
+                    child: _MainBottomNav(activeTab: _MainTab.timelapse),
                   ),
                 ],
               ),
-              const Align(
-                alignment: Alignment.bottomCenter,
-                child: _MainBottomNav(activeTab: _MainTab.timelapse),
-              ),
-            ],
-          ),
+            );
+          },
         );
       },
     );
@@ -3402,46 +4399,157 @@ class MySkyScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: CloudColors.background,
-      body: Stack(
-        children: [
-          CustomScrollView(
-            slivers: [
-              const SliverToBoxAdapter(child: _MySkyHeader()),
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(
-                      CloudLayout.screenPadding,
-                      22,
-                      CloudLayout.screenPadding,
-                      CloudLayout.bottomNavClearance),
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(
-                          maxWidth: CloudLayout.maxContentWidth),
-                      child: Column(
-                        children: [
-                          const _MyStatsRow(),
-                          const SizedBox(height: CloudLayout.sectionGap),
-                          _MyAchievementPreview(
-                            onViewAll: () => Navigator.of(context).push(
-                              _softPageRoute(const AchievementListScreen()),
-                            ),
-                          ),
-                          const SizedBox(height: CloudLayout.sectionGap),
-                          const _MySkyCalendar(),
-                        ],
+    return ValueListenableBuilder<_AuthSessionSnapshot>(
+      valueListenable: _authSession,
+      builder: (context, auth, _) {
+        return Scaffold(
+          backgroundColor: CloudColors.background,
+          body: Stack(
+            children: [
+              CustomScrollView(
+                slivers: [
+                  const SliverToBoxAdapter(child: _MySkyHeader()),
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                          CloudLayout.screenPadding,
+                          22,
+                          CloudLayout.screenPadding,
+                          CloudLayout.bottomNavClearance),
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                              maxWidth: CloudLayout.maxContentWidth),
+                          child: auth.isSignedIn
+                              ? Column(
+                                  children: [
+                                    _AccountActionCard(
+                                      displayName: auth.displayName,
+                                      email: auth.email,
+                                    ),
+                                    const SizedBox(
+                                        height: CloudLayout.sectionGap),
+                                    const _MyStatsRow(),
+                                    const SizedBox(
+                                        height: CloudLayout.sectionGap),
+                                    _MyAchievementPreview(
+                                      onViewAll: () =>
+                                          Navigator.of(context).push(
+                                        _softPageRoute(
+                                          const AchievementListScreen(),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(
+                                        height: CloudLayout.sectionGap),
+                                    const _MySkyCalendar(),
+                                  ],
+                                )
+                              : const _AuthPromptCard(
+                                  title: '로그인이 필요해요',
+                                  description:
+                                      '로그인하면 촬영 기록, 배지, 수집 통계를 확인할 수 있어요.',
+                                ),
+                        ),
                       ),
                     ),
                   ),
-                ),
+                ],
+              ),
+              const Align(
+                alignment: Alignment.bottomCenter,
+                child: _MainBottomNav(activeTab: _MainTab.me),
               ),
             ],
           ),
-          const Align(
-            alignment: Alignment.bottomCenter,
-            child: _MainBottomNav(activeTab: _MainTab.me),
+        );
+      },
+    );
+  }
+}
+
+class _AccountActionCard extends StatelessWidget {
+  const _AccountActionCard({
+    this.displayName,
+    this.email,
+  });
+
+  final String? displayName;
+  final String? email;
+
+  void _editDisplayName(BuildContext context) {
+    Navigator.of(context).push(
+      _softPageRoute(const DisplayNameScreen(requiredSetup: false)),
+    );
+  }
+
+  Future<void> _signOut(BuildContext context) async {
+    await _persistCurrentUserAppState(_appState.value);
+    await _supabaseAppService.signOut();
+    _syncAuthSession();
+    _appState.value = app_data.AppState.empty();
+    if (!context.mounted) {
+      return;
+    }
+    _activeMainTab.value = _MainTab.dex;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final name = displayName == null || displayName!.trim().isEmpty
+        ? '하늘'
+        : displayName!;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.74),
+        borderRadius: BorderRadius.circular(CloudRadius.card),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.9)),
+        boxShadow: CloudShadow.card,
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.person_rounded, color: CloudColors.accent),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: CloudColors.textPrimary,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0,
+                      ),
+                ),
+                if (email != null && email!.isNotEmpty) ...[
+                  const SizedBox(height: 3),
+                  Text(
+                    email!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: CloudColors.textSecondary,
+                          fontSize: 11,
+                          letterSpacing: 0,
+                        ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          TextButton(
+            onPressed: () => _editDisplayName(context),
+            child: const Text('이름 수정'),
+          ),
+          TextButton(
+            onPressed: () => _signOut(context),
+            child: const Text('로그아웃'),
           ),
         ],
       ),
@@ -3454,67 +4562,83 @@ class _MySkyHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<app_data.AppState>(
-      valueListenable: _appState,
-      builder: (context, appState, _) {
-        final firstCaptureDate = _visibleDomainCaptures(appState).isEmpty
-            ? null
-            : _visibleDomainCaptures(appState)
-                .map((capture) => capture.capturedAt)
-                .reduce((a, b) => a.isBefore(b) ? a : b);
-        final subtitle = firstCaptureDate == null
-            ? '아직 담은 하늘이 없어요'
-            : '구름 수집가 · ${firstCaptureDate.year}년 ${firstCaptureDate.month}월부터';
+    return ValueListenableBuilder<_AuthSessionSnapshot>(
+      valueListenable: _authSession,
+      builder: (context, auth, _) {
+        return ValueListenableBuilder<app_data.AppState>(
+          valueListenable: _appState,
+          builder: (context, appState, _) {
+            final visibleState =
+                auth.isSignedIn ? appState : app_data.AppState.empty();
+            final displayName = auth.displayName ?? '하늘';
+            final captures = _visibleDomainCaptures(visibleState);
+            final firstCaptureDate = captures.isEmpty
+                ? null
+                : captures
+                    .map((capture) => capture.capturedAt)
+                    .reduce((a, b) => a.isBefore(b) ? a : b);
+            final subtitle = auth.isSignedIn
+                ? firstCaptureDate == null
+                    ? '아직 담은 하늘이 없어요'
+                    : '구름 수집가 · ${firstCaptureDate.year}년 ${firstCaptureDate.month}월부터'
+                : '로그인하면 나만의 하늘 기록이 열려요';
 
-        return Container(
-          width: double.infinity,
-          padding: const EdgeInsets.fromLTRB(
-              CloudLayout.screenPadding, 20, CloudLayout.screenPadding, 26),
-          decoration: const BoxDecoration(gradient: CloudGradients.skyHeader),
-          child: SafeArea(
-            bottom: false,
-            child: Center(
-              child: ConstrainedBox(
-                constraints:
-                    const BoxConstraints(maxWidth: CloudLayout.maxContentWidth),
-                child: Column(
-                  children: [
-                    Container(
-                      width: 74,
-                      height: 74,
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.7),
-                        shape: BoxShape.circle,
-                        boxShadow: CloudShadow.card,
-                      ),
-                      child: const CustomPaint(
-                        painter: _MyProfileCloudPainter(),
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    Text(
-                      '하늘',
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                            color: CloudColors.textPrimary,
-                            fontSize: 20,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 0,
+            return Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(
+                  CloudLayout.screenPadding, 20, CloudLayout.screenPadding, 26),
+              decoration:
+                  const BoxDecoration(gradient: CloudGradients.skyHeader),
+              child: SafeArea(
+                bottom: false,
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                        maxWidth: CloudLayout.maxContentWidth),
+                    child: Column(
+                      children: [
+                        Container(
+                          width: 74,
+                          height: 74,
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.7),
+                            shape: BoxShape.circle,
+                            boxShadow: CloudShadow.card,
                           ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      subtitle,
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                            color: CloudColors.textSecondary,
-                            fontSize: 12,
-                            letterSpacing: 0,
+                          child: const CustomPaint(
+                            painter: _MyProfileCloudPainter(),
                           ),
+                        ),
+                        const SizedBox(height: 14),
+                        Text(
+                          displayName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style:
+                              Theme.of(context).textTheme.titleLarge?.copyWith(
+                                    color: CloudColors.textPrimary,
+                                    fontSize: 20,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 0,
+                                  ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          subtitle,
+                          style:
+                              Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                    color: CloudColors.textSecondary,
+                                    fontSize: 12,
+                                    letterSpacing: 0,
+                                  ),
+                        ),
+                      ],
                     ),
-                  ],
+                  ),
                 ),
               ),
-            ),
-          ),
+            );
+          },
         );
       },
     );
@@ -3792,12 +4916,16 @@ class _MySkyCalendarState extends State<_MySkyCalendar> {
       valueListenable: _appState,
       builder: (context, appState, _) {
         final visibleCaptures = _visibleCaptures(appState);
-        final monthCaptures = Map<DateTime, _CalendarSkyData>.fromEntries(
+        final monthCaptures = Map<DateTime, List<_CalendarSkyData>>.fromEntries(
           visibleCaptures.entries.where(
             (entry) =>
                 entry.key.year == _visibleMonth.year &&
                 entry.key.month == _visibleMonth.month,
           ),
+        );
+        final monthCaptureCount = monthCaptures.values.fold<int>(
+          0,
+          (sum, captures) => sum + captures.length,
         );
 
         return Container(
@@ -3850,7 +4978,7 @@ class _MySkyCalendarState extends State<_MySkyCalendar> {
               Text(
                 monthCaptures.isEmpty
                     ? '아직 이 달에 담은 하늘이 없어요'
-                    : '${monthCaptures.length}일의 하늘을 담았어요 · 날짜를 눌러보세요',
+                    : '${monthCaptures.length}일에 $monthCaptureCount장의 하늘을 담았어요 · 날짜를 눌러보세요',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: CloudColors.textSecondary,
                       fontSize: 11,
@@ -3904,7 +5032,7 @@ class _CalendarGrid extends StatelessWidget {
   });
 
   final DateTime visibleMonth;
-  final Map<DateTime, _CalendarSkyData> capturedDays;
+  final Map<DateTime, List<_CalendarSkyData>> capturedDays;
 
   @override
   Widget build(BuildContext context) {
@@ -3946,16 +5074,16 @@ class _CalendarGrid extends StatelessWidget {
             final date = day >= 1 && day <= daysInMonth
                 ? _dateOnly(visibleMonth.year, visibleMonth.month, day)
                 : null;
-            final data = date == null ? null : capturedDays[date];
+            final captures = date == null ? null : capturedDays[date];
             final isSelected = date == _todayDate();
 
             return _CalendarDayCell(
               day: date == null ? null : day,
-              data: data,
+              captures: captures,
               selected: isSelected,
-              onTap: data == null
+              onTap: captures == null || captures.isEmpty
                   ? null
-                  : () => _showSkyDayDetail(context, date!, data),
+                  : () => _showSkyDayDetail(context, date!, captures),
             );
           },
         ),
@@ -3967,18 +5095,22 @@ class _CalendarGrid extends StatelessWidget {
 class _CalendarDayCell extends StatelessWidget {
   const _CalendarDayCell({
     required this.day,
-    required this.data,
+    required this.captures,
     required this.selected,
     required this.onTap,
   });
 
   final int? day;
-  final _CalendarSkyData? data;
+  final List<_CalendarSkyData>? captures;
   final bool selected;
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
+    final data = captures == null || captures!.isEmpty
+        ? null
+        : _representativeCalendarSkyData(captures!);
+    final captureCount = captures?.length ?? 0;
     final hasPhoto = data != null;
     return Material(
       color: Colors.transparent,
@@ -3991,7 +5123,7 @@ class _CalendarDayCell extends StatelessWidget {
           padding: const EdgeInsets.all(6),
           decoration: BoxDecoration(
             color: hasPhoto
-                ? data!.color.withValues(alpha: 0.24)
+                ? data.color.withValues(alpha: 0.24)
                 : CloudColors.surfaceWarm.withValues(alpha: 0.38),
             borderRadius: BorderRadius.circular(CloudRadius.tile),
             border: selected
@@ -4000,13 +5132,43 @@ class _CalendarDayCell extends StatelessWidget {
                     color: Colors.white.withValues(alpha: hasPhoto ? 0.46 : 0),
                   ),
           ),
-          child: Text(
-            day == null ? '' : '$day',
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: hasPhoto ? Colors.white : CloudColors.textMuted,
-                  fontSize: 9,
-                  fontWeight: hasPhoto ? FontWeight.w700 : FontWeight.w400,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              Align(
+                alignment: Alignment.bottomRight,
+                child: Text(
+                  day == null ? '' : '$day',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: hasPhoto ? Colors.white : CloudColors.textMuted,
+                        fontSize: 9,
+                        fontWeight:
+                            hasPhoto ? FontWeight.w700 : FontWeight.w400,
+                      ),
                 ),
+              ),
+              if (captureCount > 1)
+                Align(
+                  alignment: Alignment.topRight,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.86),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      '+${captureCount - 1}',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: CloudColors.accent,
+                            fontSize: 8,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 0,
+                          ),
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
       ),
@@ -4017,27 +5179,31 @@ class _CalendarDayCell extends StatelessWidget {
 void _showSkyDayDetail(
   BuildContext context,
   DateTime date,
-  _CalendarSkyData data,
+  List<_CalendarSkyData> captures,
 ) {
   showModalBottomSheet<void>(
     context: context,
     backgroundColor: Colors.transparent,
-    builder: (context) => _SkyDayDetailSheet(date: date, data: data),
+    builder: (context) => _SkyDayDetailSheet(date: date, captures: captures),
   );
 }
 
 class _SkyDayDetailSheet extends StatelessWidget {
   const _SkyDayDetailSheet({
     required this.date,
-    required this.data,
+    required this.captures,
   });
 
   final DateTime date;
-  final _CalendarSkyData data;
+  final List<_CalendarSkyData> captures;
 
   @override
   Widget build(BuildContext context) {
+    final dayCaptures = _sortedCalendarSkyData(captures);
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.82;
+
     return Container(
+      constraints: BoxConstraints(maxHeight: maxHeight),
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 26),
       decoration: const BoxDecoration(
         color: CloudColors.background,
@@ -4045,93 +5211,125 @@ class _SkyDayDetailSheet extends StatelessWidget {
       ),
       child: SafeArea(
         top: false,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Center(
-              child: Container(
-                width: 42,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: CloudColors.lockBorder,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-              ),
-            ),
-            const SizedBox(height: 18),
-            Text(
-              '${date.year}년 ${date.month}월 ${date.day}일의 하늘',
-              style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                    color: CloudColors.textPrimary,
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0,
-                  ),
-            ),
-            const SizedBox(height: 12),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(16),
-              child: AspectRatio(
-                aspectRatio: 16 / 9,
-                child: data.photoDataUrl == null
-                    ? CustomPaint(
-                        painter: _FeedCloudPainter(
-                          accentColor: data.color,
-                          drawingType: data.drawingType,
-                        ),
-                      )
-                    : Image.network(
-                        data.photoDataUrl!,
-                        fit: BoxFit.cover,
-                        errorBuilder: (context, error, stackTrace) =>
-                            CustomPaint(
-                          painter: _FeedCloudPainter(
-                            accentColor: data.color,
-                            drawingType: data.drawingType,
-                          ),
-                        ),
-                      ),
-              ),
-            ),
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    '${data.cloudName} · ${data.location}',
-                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: CloudColors.textSecondary,
-                          fontSize: 13,
-                          letterSpacing: 0,
-                        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 42,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: CloudColors.lockBorder,
+                    borderRadius: BorderRadius.circular(999),
                   ),
                 ),
+              ),
+              const SizedBox(height: 18),
+              Text(
+                '${date.year}년 ${date.month}월 ${date.day}일의 하늘',
+                style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                      color: CloudColors.textPrimary,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0,
+                    ),
+              ),
+              if (dayCaptures.length > 1) ...[
+                const SizedBox(height: 6),
                 Text(
-                  '${data.score}점',
-                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        color: CloudColors.accent,
-                        fontSize: 24,
-                        fontWeight: FontWeight.w700,
+                  '${dayCaptures.length}장의 하늘을 담았어요',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: CloudColors.textSecondary,
+                        fontSize: 12,
                         letterSpacing: 0,
                       ),
                 ),
               ],
-            ),
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                _MiniScorePill(
-                    label: '구도', score: data.scoreDetail.composition),
-                _MiniScorePill(label: '색감', score: data.scoreDetail.color),
-                _MiniScorePill(label: '선명도', score: data.scoreDetail.sharpness),
+              const SizedBox(height: 12),
+              for (var index = 0; index < dayCaptures.length; index++) ...[
+                _SkyDayCaptureDetail(data: dayCaptures[index]),
+                if (index != dayCaptures.length - 1) ...[
+                  const SizedBox(height: 16),
+                  Divider(
+                    color: CloudColors.lockBorder.withValues(alpha: 0.44),
+                    height: 1,
+                  ),
+                  const SizedBox(height: 16),
+                ],
               ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SkyDayCaptureDetail extends StatelessWidget {
+  const _SkyDayCaptureDetail({required this.data});
+
+  final _CalendarSkyData data;
+
+  @override
+  Widget build(BuildContext context) {
+    final fallback = CustomPaint(
+      painter: _FeedCloudPainter(
+        accentColor: data.color,
+        drawingType: data.drawingType,
+      ),
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(16),
+          child: AspectRatio(
+            aspectRatio: 16 / 9,
+            child: _SkyPhotoImage(
+              source: data.photoDataUrl,
+              fit: BoxFit.cover,
+              fallback: fallback,
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '${data.cloudName} · ${data.location}',
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: CloudColors.textSecondary,
+                      fontSize: 13,
+                      letterSpacing: 0,
+                    ),
+              ),
+            ),
+            Text(
+              '${data.score}점',
+              style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                    color: CloudColors.accent,
+                    fontSize: 24,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0,
+                  ),
             ),
           ],
         ),
-      ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            _MiniScorePill(label: '구도', score: data.scoreDetail.composition),
+            _MiniScorePill(label: '색감', score: data.scoreDetail.color),
+            _MiniScorePill(label: '선명도', score: data.scoreDetail.sharpness),
+          ],
+        ),
+      ],
     );
   }
 }
@@ -4143,6 +5341,7 @@ class _CalendarSkyData {
     this.score,
     this.color,
     this.drawingType, {
+    required this.capturedAt,
     this.cloudType,
     this.photoDataUrl,
     this.scoreDetail = const app_data.SkyScore(
@@ -4161,6 +5360,7 @@ class _CalendarSkyData {
   final int score;
   final Color color;
   final _DexDrawingType drawingType;
+  final DateTime capturedAt;
   final CloudType? cloudType;
   final String? photoDataUrl;
   final app_data.SkyScore scoreDetail;
@@ -4280,8 +5480,9 @@ class _TodaySkyCard extends StatelessWidget {
     return ValueListenableBuilder<app_data.AppState>(
       valueListenable: _appState,
       builder: (context, appState, _) {
-        final latest = _latestCaptureEntry(appState);
-        final latestCapture = _latestVisiblePhotoCapture(appState);
+        final visibleState = _isSignedIn ? appState : app_data.AppState.empty();
+        final latest = _latestCaptureEntry(visibleState);
+        final latestCapture = _latestVisiblePhotoCapture(visibleState);
 
         return Container(
           width: double.infinity,
@@ -4426,13 +5627,11 @@ class _TodaySkyImage extends StatelessWidget {
         color: const Color(0xFFEAF7FF),
         borderRadius: BorderRadius.circular(22),
       ),
-      child: photoDataUrl == null
-          ? fallback
-          : Image.network(
-              photoDataUrl,
-              fit: BoxFit.cover,
-              errorBuilder: (context, error, stackTrace) => fallback,
-            ),
+      child: _SkyPhotoImage(
+        source: photoDataUrl,
+        fit: BoxFit.cover,
+        fallback: fallback,
+      ),
     );
   }
 }
@@ -5149,7 +6348,8 @@ class _CollectionProgressState extends State<_CollectionProgress> {
     return ValueListenableBuilder<app_data.AppState>(
       valueListenable: _appState,
       builder: (context, appState, _) {
-        final sections = _buildAtlasSections(appState);
+        final visibleState = _isSignedIn ? appState : app_data.AppState.empty();
+        final sections = _buildAtlasSections(visibleState);
         final selectedSection = sections[_selectedIndex];
 
         return _Panel(
@@ -5530,7 +6730,8 @@ class _RecentBadges extends StatelessWidget {
     return ValueListenableBuilder<app_data.AppState>(
       valueListenable: _appState,
       builder: (context, appState, _) {
-        final achievements = _buildAchievementData(appState);
+        final visibleState = _isSignedIn ? appState : app_data.AppState.empty();
+        final achievements = _buildAchievementData(visibleState);
         final earnedBadges = achievements
             .where((achievement) => achievement.earned)
             .take(3)
@@ -5681,13 +6882,23 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
     try {
       final posts = await repository.fetchPublicFeed();
       var likeStates = const <String, app_data.FeedPostLikeState>{};
+      var commentCounts = const <String, int>{};
+      final postIds = [for (final post in posts) post.id];
       try {
         likeStates = await repository.fetchFeedPostLikeStates(
-          postIds: [for (final post in posts) post.id],
-          userId: _currentUserId,
+          postIds: postIds,
+          userId: _currentUserId ?? '',
         );
       } catch (error, stackTrace) {
         debugPrint('Supabase feed like fetch failed: $error');
+        debugPrintStack(stackTrace: stackTrace);
+      }
+      try {
+        commentCounts = await repository.fetchFeedCommentCounts(
+          postIds: postIds,
+        );
+      } catch (error, stackTrace) {
+        debugPrint('Supabase feed comment count fetch failed: $error');
         debugPrintStack(stackTrace: stackTrace);
       }
       final items = [
@@ -5698,6 +6909,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                 ? null
                 : repository.publicImageUrl(post.imagePath),
             likeState: likeStates[post.id],
+            commentCount: commentCounts[post.id] ?? 0,
           ),
       ];
       if (!mounted) {
@@ -5727,6 +6939,11 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
 
   Future<void> _toggleLike(_FeedItemData item) async {
     if (_syncingLikeIds.contains(item.id)) {
+      return;
+    }
+    final userId = _currentUserId;
+    if (userId == null) {
+      _openAuthScreen(context);
       return;
     }
     HapticFeedback.lightImpact();
@@ -5762,7 +6979,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
     try {
       final likeState = await repository.setFeedPostLiked(
         postId: item.id,
-        userId: _currentUserId,
+        userId: userId,
         liked: nextLiked,
       );
       if (!mounted) {
@@ -5792,19 +7009,61 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
     }
   }
 
+  void _openCommentsSheet(_FeedItemData item) {
+    final repository = _remoteFeedRepository();
+    if (repository == null || !_remoteFeedAvailable) {
+      _showFeedCommentUnavailableNotice(context);
+      return;
+    }
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        final bottomInset = MediaQuery.viewInsetsOf(sheetContext).bottom;
+        return AnimatedPadding(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOut,
+          padding: EdgeInsets.only(bottom: bottomInset),
+          child: DraggableScrollableSheet(
+            expand: false,
+            initialChildSize: 0.72,
+            minChildSize: 0.34,
+            maxChildSize: 0.88,
+            builder: (context, scrollController) {
+              return _FeedCommentsSheet(
+                repository: repository,
+                item: item,
+                scrollController: scrollController,
+                currentUserId: _currentUserId,
+                authorName: _currentDisplayName(),
+                onChanged: _loadRemoteFeed,
+              );
+            },
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder<app_data.AppState>(
       valueListenable: _appState,
       builder: (context, appState, _) {
+        final signedIn = _isSignedIn;
         final items = _feedItemsForState(
           appState: appState,
           remoteItems: _remoteItems,
-          includeLocalItems: !_remoteFeedAvailable,
+          includeLocalItems: signedIn && !_remoteFeedAvailable,
         );
-        final latestCapture = _latestVisiblePhotoCapture(appState);
+        final latestCapture =
+            signedIn ? _latestVisiblePhotoCapture(appState) : null;
         final currentUserFeedItem = _currentUserFeedItem(items);
         final showFeedComposeEntry = !_loadingRemoteFeed &&
+            signedIn &&
             items.isNotEmpty &&
             currentUserFeedItem == null &&
             latestCapture != null;
@@ -5917,6 +7176,9 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                                       onLike: () {
                                         _toggleLike(item);
                                       },
+                                      onComment: () {
+                                        _openCommentsSheet(item);
+                                      },
                                       onEdit: item.ownerId == _currentUserId
                                           ? () => _openFeedComposeSheet(
                                                 context,
@@ -5925,6 +7187,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                                                   appState,
                                                   item,
                                                 ),
+                                                editingItem: item,
                                                 initialCaption: item.caption,
                                                 editing: true,
                                                 onShared: _loadRemoteFeed,
@@ -6021,11 +7284,14 @@ _FeedItemData _feedItemFromLocalPost(
     caption: post.caption,
     likeCount: post.likeCount,
     likedByMe: post.likedByMe,
+    commentCount: 0,
     timeOfDay: _feedTimeOfDay(post.createdAt),
     createdAt: _relativeFeedTime(post.createdAt),
     color: _legacyColorForCloudType(cloudType),
     drawingType: _legacyDrawingForCloudType(cloudType),
     photoDataUrl: capture.photoDataUrl,
+    cropX: post.cropX,
+    cropY: post.cropY,
   );
 }
 
@@ -6033,6 +7299,7 @@ _FeedItemData _feedItemFromRemotePost(
   app_data.RemoteFeedPost post, {
   required String? imageUrl,
   app_data.FeedPostLikeState? likeState,
+  int commentCount = 0,
 }) {
   final cloudType = _cloudTypeFromRemote(post.cloudType);
   final typeInfo = cloudType == null ? null : cloudDexInfoByType[cloudType];
@@ -6058,11 +7325,14 @@ _FeedItemData _feedItemFromRemotePost(
     caption: post.caption,
     likeCount: likeState?.likeCount ?? post.likeCount,
     likedByMe: likeState?.likedByMe ?? post.likedByMe,
+    commentCount: commentCount,
     timeOfDay: _feedTimeOfDay(post.updatedAt),
     createdAt: _relativeFeedTime(post.updatedAt),
     color: color,
     drawingType: drawingType,
     photoDataUrl: imageUrl,
+    cropX: post.cropX,
+    cropY: post.cropY,
   );
 }
 
@@ -6102,10 +7372,13 @@ List<_FeedItemData> _demoFeedItems() {
         caption: item.caption,
         likeCount: item.likeCount,
         likedByMe: item.likedByMe,
+        commentCount: 0,
         timeOfDay: item.timeOfDay,
         createdAt: item.createdAt,
         color: _demoStyleColor(item.styleKey),
         drawingType: _demoStyleDrawingType(item.styleKey),
+        cropX: 0,
+        cropY: 0,
       ),
   ];
 }
@@ -6154,10 +7427,13 @@ class _FeedItemData {
     required this.caption,
     required this.likeCount,
     required this.likedByMe,
+    required this.commentCount,
     required this.timeOfDay,
     required this.createdAt,
     required this.color,
     required this.drawingType,
+    required this.cropX,
+    required this.cropY,
     this.photoDataUrl,
   });
 
@@ -6172,10 +7448,13 @@ class _FeedItemData {
   final String caption;
   final int likeCount;
   final bool likedByMe;
+  final int commentCount;
   final String timeOfDay;
   final String createdAt;
   final Color color;
   final _DexDrawingType drawingType;
+  final double cropX;
+  final double cropY;
   final String? photoDataUrl;
 }
 
@@ -6413,26 +7692,36 @@ class _FeedLoadingState extends StatelessWidget {
 
 class _FeedComposeSheet extends StatefulWidget {
   const _FeedComposeSheet({
+    required this.scrollController,
     required this.captures,
     required this.initialCapture,
+    required this.editingItem,
     required this.initialCaption,
     required this.editing,
     required this.onShare,
   });
 
+  final ScrollController scrollController;
   final List<app_data.SkyCapture> captures;
-  final app_data.SkyCapture initialCapture;
+  final app_data.SkyCapture? initialCapture;
+  final _FeedItemData? editingItem;
   final String initialCaption;
   final bool editing;
-  final Future<void> Function(app_data.SkyCapture capture, String caption)
-      onShare;
+  final Future<void> Function(
+    app_data.SkyCapture? capture,
+    String caption,
+    double cropX,
+    double cropY,
+  ) onShare;
 
   @override
   State<_FeedComposeSheet> createState() => _FeedComposeSheetState();
 }
 
 class _FeedComposeSheetState extends State<_FeedComposeSheet> {
-  late app_data.SkyCapture _selectedCapture;
+  app_data.SkyCapture? _selectedCapture;
+  double _cropX = 0;
+  double _cropY = 0;
   final TextEditingController _captionController = TextEditingController();
 
   @override
@@ -6450,194 +7739,238 @@ class _FeedComposeSheetState extends State<_FeedComposeSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
-    final maxHeight = MediaQuery.sizeOf(context).height * 0.86;
-
-    return AnimatedPadding(
-      duration: const Duration(milliseconds: 180),
-      curve: Curves.easeOut,
-      padding: EdgeInsets.only(bottom: bottomInset),
-      child: Align(
-        alignment: Alignment.bottomCenter,
-        child: ConstrainedBox(
-          constraints:
-              const BoxConstraints(maxWidth: CloudLayout.maxContentWidth),
-          child: Container(
-            constraints: BoxConstraints(maxHeight: maxHeight),
-            decoration: const BoxDecoration(
-              color: CloudColors.background,
-              borderRadius: BorderRadius.vertical(
-                top: Radius.circular(CloudRadius.headerSheet),
-              ),
+    return Align(
+      alignment: Alignment.bottomCenter,
+      child: ConstrainedBox(
+        constraints:
+            const BoxConstraints(maxWidth: CloudLayout.maxContentWidth),
+        child: Container(
+          decoration: const BoxDecoration(
+            color: CloudColors.background,
+            borderRadius: BorderRadius.vertical(
+              top: Radius.circular(CloudRadius.headerSheet),
             ),
-            child: SafeArea(
-              top: false,
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(20, 12, 20, 22),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Center(
-                      child: Container(
-                        width: 42,
-                        height: 4,
-                        decoration: BoxDecoration(
-                          color: CloudColors.textSecondary.withValues(
-                            alpha: 0.22,
-                          ),
-                          borderRadius: BorderRadius.circular(999),
+          ),
+          child: SafeArea(
+            top: false,
+            child: SingleChildScrollView(
+              controller: widget.scrollController,
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 22),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 42,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: CloudColors.textSecondary.withValues(
+                          alpha: 0.22,
                         ),
+                        borderRadius: BorderRadius.circular(999),
                       ),
                     ),
-                    const SizedBox(height: 18),
-                    Text(
-                      widget.editing ? '하늘 피드 수정' : '하늘 피드 작성',
-                      style:
-                          Theme.of(context).textTheme.headlineMedium?.copyWith(
-                                color: CloudColors.textPrimary,
-                                fontSize: 28,
-                                height: 1.1,
-                                letterSpacing: 0,
-                              ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      widget.editing
-                          ? '피드에 남길 사진과 말을 다시 정리해 주세요.'
-                          : '공유할 사진을 고르고, 오늘 하늘에 남기고 싶은 말을 적어주세요.',
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                            color: CloudColors.textSecondary,
-                            fontSize: 13,
-                            height: 1.45,
-                            letterSpacing: 0,
-                          ),
-                    ),
-                    const SizedBox(height: 18),
-                    const _FeedComposeSectionTitle(label: '업로드할 사진'),
-                    const SizedBox(height: 10),
-                    SizedBox(
-                      height: 116,
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        itemCount: widget.captures.length,
-                        separatorBuilder: (_, __) => const SizedBox(width: 10),
-                        itemBuilder: (context, index) {
-                          final capture = widget.captures[index];
-                          return _FeedComposeCaptureOption(
-                            capture: capture,
-                            selected: capture.id == _selectedCapture.id,
-                            onTap: () {
-                              setState(() {
-                                _selectedCapture = capture;
-                              });
-                            },
-                          );
-                        },
-                      ),
-                    ),
-                    const SizedBox(height: 20),
-                    const _FeedComposeSectionTitle(label: '코멘트'),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: _captionController,
-                      maxLines: 3,
-                      textInputAction: TextInputAction.newline,
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                            color: CloudColors.textPrimary,
-                            fontSize: 14,
-                            height: 1.45,
-                            letterSpacing: 0,
-                          ),
-                      decoration: InputDecoration(
-                        hintText: '오늘의 하늘을 보며 떠오른 말을 적어보세요.',
-                        hintStyle:
-                            Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                  color: CloudColors.textSecondary.withValues(
-                                    alpha: 0.74,
-                                  ),
-                                  fontSize: 13,
-                                  letterSpacing: 0,
-                                ),
-                        filled: true,
-                        fillColor: Colors.white.withValues(alpha: 0.82),
-                        contentPadding: const EdgeInsets.all(16),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(18),
-                          borderSide: BorderSide(
-                            color: CloudColors.textSecondary.withValues(
-                              alpha: 0.14,
-                            ),
-                          ),
+                  ),
+                  const SizedBox(height: 18),
+                  Text(
+                    widget.editing ? '하늘 피드 수정' : '하늘 피드 작성',
+                    style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                          color: CloudColors.textPrimary,
+                          fontSize: 28,
+                          height: 1.1,
+                          letterSpacing: 0,
                         ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(18),
-                          borderSide: BorderSide(
-                            color: CloudColors.textSecondary.withValues(
-                              alpha: 0.14,
-                            ),
-                          ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    widget.editing
+                        ? '피드에 남길 사진과 말을 다시 정리해 주세요.'
+                        : '공유할 사진을 고르고, 오늘 하늘에 남기고 싶은 말을 적어주세요.',
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          color: CloudColors.textSecondary,
+                          fontSize: 13,
+                          height: 1.45,
+                          letterSpacing: 0,
                         ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(18),
-                          borderSide: BorderSide(
-                            color: CloudColors.accent.withValues(alpha: 0.55),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 20),
-                    const _FeedComposeSectionTitle(label: '공개할 구름 분석 정보'),
-                    const SizedBox(height: 10),
-                    _FeedComposeAnalysisCard(capture: _selectedCapture),
-                    const SizedBox(height: 22),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: OutlinedButton(
-                            onPressed: () => Navigator.of(context).pop(),
-                            style: OutlinedButton.styleFrom(
-                              minimumSize: const Size.fromHeight(52),
-                              foregroundColor: CloudColors.textSecondary,
-                              side: BorderSide(
-                                color: CloudColors.textSecondary.withValues(
-                                  alpha: 0.18,
-                                ),
-                              ),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(18),
-                              ),
-                            ),
-                            child: const Text('취소'),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: FilledButton.icon(
-                            onPressed: () => widget.onShare(
-                              _selectedCapture,
-                              _captionController.text,
-                            ),
-                            style: FilledButton.styleFrom(
-                              minimumSize: const Size.fromHeight(52),
-                              backgroundColor: CloudColors.accent,
-                              foregroundColor: Colors.white,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(18),
-                              ),
-                            ),
-                            icon: const Icon(Icons.ios_share_rounded),
-                            label: Text(widget.editing ? '수정 완료' : '공유하기'),
-                          ),
-                        ),
-                      ],
+                  ),
+                  const SizedBox(height: 18),
+                  _buildPhotoSection(),
+                  if (_selectedCapture != null) ...[
+                    const SizedBox(height: 16),
+                    _FeedCropPreview(
+                      capture: _selectedCapture!,
+                      cropX: _cropX,
+                      cropY: _cropY,
+                      onChanged: (cropX, cropY) {
+                        setState(() {
+                          _cropX = cropX;
+                          _cropY = cropY;
+                        });
+                      },
                     ),
                   ],
-                ),
+                  const SizedBox(height: 20),
+                  const _FeedComposeSectionTitle(label: '코멘트'),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _captionController,
+                    maxLines: 3,
+                    textInputAction: TextInputAction.newline,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          color: CloudColors.textPrimary,
+                          fontSize: 14,
+                          height: 1.45,
+                          letterSpacing: 0,
+                        ),
+                    decoration: InputDecoration(
+                      hintText: '오늘의 하늘을 보며 떠오른 말을 적어보세요.',
+                      hintStyle:
+                          Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                color: CloudColors.textSecondary.withValues(
+                                  alpha: 0.74,
+                                ),
+                                fontSize: 13,
+                                letterSpacing: 0,
+                              ),
+                      filled: true,
+                      fillColor: Colors.white.withValues(alpha: 0.82),
+                      contentPadding: const EdgeInsets.all(16),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(18),
+                        borderSide: BorderSide(
+                          color: CloudColors.textSecondary.withValues(
+                            alpha: 0.14,
+                          ),
+                        ),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(18),
+                        borderSide: BorderSide(
+                          color: CloudColors.textSecondary.withValues(
+                            alpha: 0.14,
+                          ),
+                        ),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(18),
+                        borderSide: BorderSide(
+                          color: CloudColors.accent.withValues(alpha: 0.55),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  const _FeedComposeSectionTitle(label: '공개할 구름 분석 정보'),
+                  const SizedBox(height: 10),
+                  if (_selectedCapture != null)
+                    _FeedComposeAnalysisCard(capture: _selectedCapture!)
+                  else if (widget.editingItem != null)
+                    _FeedComposeExistingAnalysisCard(
+                      item: widget.editingItem!,
+                    ),
+                  const SizedBox(height: 22),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () => Navigator.of(context).pop(),
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size.fromHeight(52),
+                            foregroundColor: CloudColors.textSecondary,
+                            side: BorderSide(
+                              color: CloudColors.textSecondary.withValues(
+                                alpha: 0.18,
+                              ),
+                            ),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(18),
+                            ),
+                          ),
+                          child: const Text('취소'),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: () => widget.onShare(
+                            _selectedCapture,
+                            _captionController.text,
+                            _cropX,
+                            _cropY,
+                          ),
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size.fromHeight(52),
+                            backgroundColor: CloudColors.accent,
+                            foregroundColor: Colors.white,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(18),
+                            ),
+                          ),
+                          icon: const Icon(Icons.ios_share_rounded),
+                          label: Text(widget.editing ? '수정 완료' : '공유하기'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ),
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildPhotoSection() {
+    final editingItem = widget.editingItem;
+    if (widget.editing && editingItem != null) {
+      if (widget.captures.isEmpty) {
+        return const SizedBox.shrink();
+      }
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const _FeedComposeSectionTitle(label: '새 사진으로 교체'),
+          const SizedBox(height: 10),
+          _buildCapturePicker(),
+        ],
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const _FeedComposeSectionTitle(label: '업로드할 사진'),
+        const SizedBox(height: 10),
+        _buildCapturePicker(),
+      ],
+    );
+  }
+
+  Widget _buildCapturePicker() {
+    return SizedBox(
+      height: 156,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: widget.captures.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 10),
+        itemBuilder: (context, index) {
+          final capture = widget.captures[index];
+          return _FeedComposeCaptureOption(
+            capture: capture,
+            selected: _selectedCapture?.id == capture.id,
+            onTap: () {
+              setState(() {
+                if (_selectedCapture?.id != capture.id) {
+                  _cropX = 0;
+                  _cropY = 0;
+                }
+                _selectedCapture = capture;
+              });
+            },
+          );
+        },
       ),
     );
   }
@@ -6683,7 +8016,7 @@ class _FeedComposeCaptureOption extends StatelessWidget {
         onTap: onTap,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 160),
-          width: 98,
+          width: 125,
           padding: const EdgeInsets.all(4),
           decoration: BoxDecoration(
             color: selected
@@ -6699,19 +8032,95 @@ class _FeedComposeCaptureOption extends StatelessWidget {
           ),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(17),
-            child: imageUrl == null
-                ? const ColoredBox(color: Color(0xFFE6EEF5))
-                : Image.network(
-                    imageUrl,
-                    fit: BoxFit.cover,
-                    filterQuality: FilterQuality.medium,
-                    errorBuilder: (context, error, stackTrace) {
-                      return const ColoredBox(color: Color(0xFFE6EEF5));
-                    },
-                  ),
+            child: _SkyPhotoImage(
+              source: imageUrl,
+              fit: BoxFit.cover,
+              filterQuality: FilterQuality.medium,
+              fallback: const ColoredBox(color: Color(0xFFE6EEF5)),
+            ),
           ),
         ),
       ),
+    );
+  }
+}
+
+class _FeedCropPreview extends StatelessWidget {
+  const _FeedCropPreview({
+    required this.capture,
+    required this.cropX,
+    required this.cropY,
+    required this.onChanged,
+  });
+
+  final app_data.SkyCapture capture;
+  final double cropX;
+  final double cropY;
+  final void Function(double cropX, double cropY) onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const _FeedComposeSectionTitle(label: '피드 미리보기'),
+        const SizedBox(height: 10),
+        Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 240),
+            child: GestureDetector(
+              onPanUpdate: (details) {
+                onChanged(
+                  _normalizedCropValue(cropX - details.delta.dx / 96),
+                  _normalizedCropValue(cropY - details.delta.dy / 128),
+                );
+              },
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(18),
+                child: AspectRatio(
+                  aspectRatio: _feedImageAspectRatio,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      _SkyPhotoImage(
+                        source: capture.photoDataUrl,
+                        fit: BoxFit.cover,
+                        alignment: _feedCropAlignment(cropX, cropY),
+                        filterQuality: FilterQuality.medium,
+                        fallback: const ColoredBox(color: Color(0xFFE6EEF5)),
+                      ),
+                      Positioned(
+                        left: 12,
+                        bottom: 12,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.82),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            capture.cloudName,
+                            style:
+                                Theme.of(context).textTheme.bodySmall?.copyWith(
+                                      color: CloudColors.textPrimary,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: 0,
+                                    ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -6804,6 +8213,90 @@ class _FeedComposeAnalysisCard extends StatelessWidget {
                   icon: Icons.favorite_rounded,
                   label: '${capture.similarShape} 닮음',
                 ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FeedComposeExistingAnalysisCard extends StatelessWidget {
+  const _FeedComposeExistingAnalysisCard({required this.item});
+
+  final _FeedItemData item;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.78),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.9)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: item.color.withValues(alpha: 0.2),
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(
+                  Icons.cloud_rounded,
+                  color: item.color,
+                  size: 24,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      item.cloudName,
+                      style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                            color: CloudColors.textPrimary,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 0,
+                          ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '${item.category} / ${item.authorRegion}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                            color: CloudColors.textSecondary,
+                            fontSize: 12,
+                            letterSpacing: 0,
+                          ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              _FeedComposeInfoChip(
+                icon: Icons.auto_awesome_rounded,
+                label: item.category,
+              ),
+              _FeedComposeInfoChip(
+                icon: Icons.stars_rounded,
+                label: item.mood,
+              ),
             ],
           ),
         ],
@@ -6978,123 +8471,132 @@ class _SkyMapScreenState extends State<SkyMapScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<app_data.AppState>(
-      valueListenable: _appState,
-      builder: (context, appState, _) {
-        final regions = _remoteMapAvailable
-            ? _skyRegionRanksForRemotePosts(_remoteMapPosts)
-            : _skyRegionRanksForState(appState);
-        final hasHiddenLocationCaptures = _remoteMapAvailable
-            ? _hasHiddenLocationRemotePosts(_remoteMapPosts)
-            : _hasHiddenLocationCaptures(appState);
-        final totalCount =
-            regions.fold<int>(0, (sum, item) => sum + item.count);
-        final summary = totalCount == 0
-            ? '아직 지도에 담긴 하늘이 없어요'
-            : '${regions.length}개 지역에 하늘 기록이 있어요';
+    return ValueListenableBuilder<_AuthSessionSnapshot>(
+      valueListenable: _authSession,
+      builder: (context, auth, _) {
+        return ValueListenableBuilder<app_data.AppState>(
+          valueListenable: _appState,
+          builder: (context, appState, _) {
+            final visibleState =
+                auth.isSignedIn ? appState : app_data.AppState.empty();
+            final regions = _remoteMapAvailable
+                ? _skyRegionRanksForRemotePosts(_remoteMapPosts)
+                : _skyRegionRanksForState(visibleState);
+            final hasHiddenLocationCaptures = _remoteMapAvailable
+                ? _hasHiddenLocationRemotePosts(_remoteMapPosts)
+                : _hasHiddenLocationCaptures(visibleState);
+            final totalCount =
+                regions.fold<int>(0, (sum, item) => sum + item.count);
+            final summary = totalCount == 0
+                ? '아직 지도에 담긴 하늘이 없어요'
+                : '${regions.length}개 지역에 하늘 기록이 있어요';
 
-        return Scaffold(
-          backgroundColor: CloudColors.background,
-          body: RefreshIndicator(
-            color: CloudColors.accent,
-            onRefresh: _loadRemoteMapPosts,
-            child: CustomScrollView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              slivers: [
-                SliverToBoxAdapter(
-                  child: Container(
-                    padding: const EdgeInsets.fromLTRB(
-                        CloudLayout.screenPadding,
-                        CloudLayout.headerTopPadding,
-                        CloudLayout.screenPadding,
-                        CloudLayout.headerTopPadding),
-                    decoration:
-                        const BoxDecoration(gradient: CloudGradients.skyHeader),
-                    child: SafeArea(
-                      bottom: false,
-                      child: Center(
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(
-                              maxWidth: CloudLayout.maxContentWidth),
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              Align(
-                                alignment: Alignment.centerLeft,
-                                child: _FeedBackButton(
-                                  onTap: () => Navigator.of(context).pop(),
-                                ),
-                              ),
-                              Column(
-                                mainAxisSize: MainAxisSize.min,
+            return Scaffold(
+              backgroundColor: CloudColors.background,
+              body: RefreshIndicator(
+                color: CloudColors.accent,
+                onRefresh: _loadRemoteMapPosts,
+                child: CustomScrollView(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  slivers: [
+                    SliverToBoxAdapter(
+                      child: Container(
+                        padding: const EdgeInsets.fromLTRB(
+                            CloudLayout.screenPadding,
+                            CloudLayout.headerTopPadding,
+                            CloudLayout.screenPadding,
+                            CloudLayout.headerTopPadding),
+                        decoration: const BoxDecoration(
+                            gradient: CloudGradients.skyHeader),
+                        child: SafeArea(
+                          bottom: false,
+                          child: Center(
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                  maxWidth: CloudLayout.maxContentWidth),
+                              child: Stack(
+                                alignment: Alignment.center,
                                 children: [
-                                  Text(
-                                    '하늘 지도',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .titleLarge
-                                        ?.copyWith(
-                                          color: CloudColors.textPrimary,
-                                          fontSize: 24,
-                                          fontWeight: FontWeight.w700,
-                                          letterSpacing: 0,
-                                        ),
+                                  Align(
+                                    alignment: Alignment.centerLeft,
+                                    child: _FeedBackButton(
+                                      onTap: () => Navigator.of(context).pop(),
+                                    ),
                                   ),
-                                  const SizedBox(height: 8),
-                                  Text(
-                                    summary,
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .bodySmall
-                                        ?.copyWith(
-                                          color: CloudColors.textSecondary,
-                                          fontSize: 12,
-                                          letterSpacing: 0,
-                                        ),
+                                  Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        '하늘 지도',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .titleLarge
+                                            ?.copyWith(
+                                              color: CloudColors.textPrimary,
+                                              fontSize: 24,
+                                              fontWeight: FontWeight.w700,
+                                              letterSpacing: 0,
+                                            ),
+                                      ),
+                                      const SizedBox(height: 8),
+                                      Text(
+                                        summary,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall
+                                            ?.copyWith(
+                                              color: CloudColors.textSecondary,
+                                              fontSize: 12,
+                                              letterSpacing: 0,
+                                            ),
+                                      ),
+                                    ],
                                   ),
                                 ],
                               ),
-                            ],
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                ),
-                SliverToBoxAdapter(
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(
-                          maxWidth: CloudLayout.maxContentWidth),
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(
-                            CloudLayout.screenPadding,
-                            CloudLayout.screenPadding,
-                            CloudLayout.screenPadding,
-                            28),
-                        child: regions.isEmpty
-                            ? _SkyMapEmptyState(
-                                showLocationNotice: hasHiddenLocationCaptures,
-                              )
-                            : Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  _SkyRegionBubbleMap(regions: regions),
-                                  const SizedBox(height: 24),
-                                  _RegionRankingCard(regions: regions),
-                                  if (hasHiddenLocationCaptures) ...[
-                                    const SizedBox(height: 12),
-                                    const _SkyMapLocationNotice(),
-                                  ],
-                                ],
-                              ),
+                    SliverToBoxAdapter(
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                              maxWidth: CloudLayout.maxContentWidth),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(
+                                CloudLayout.screenPadding,
+                                CloudLayout.screenPadding,
+                                CloudLayout.screenPadding,
+                                28),
+                            child: regions.isEmpty
+                                ? _SkyMapEmptyState(
+                                    showLocationNotice:
+                                        hasHiddenLocationCaptures,
+                                  )
+                                : Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      _SkyRegionBubbleMap(regions: regions),
+                                      const SizedBox(height: 24),
+                                      _RegionRankingCard(regions: regions),
+                                      if (hasHiddenLocationCaptures) ...[
+                                        const SizedBox(height: 12),
+                                        const _SkyMapLocationNotice(),
+                                      ],
+                                    ],
+                                  ),
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                  ],
                 ),
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         );
       },
     );
@@ -7184,7 +8686,7 @@ List<_SkyRegionRank> _skyRegionRanksFromUserIds(
 }
 
 String _ownerIdForCapture(app_data.SkyCapture capture) {
-  return _currentUserId;
+  return _currentUserId ?? 'signed-out-user';
 }
 
 bool _hasHiddenLocationCaptures(app_data.AppState state) {
@@ -7796,6 +9298,436 @@ class _RegionRankRow extends StatelessWidget {
   }
 }
 
+class _FeedCommentsSheet extends StatefulWidget {
+  const _FeedCommentsSheet({
+    required this.repository,
+    required this.item,
+    required this.scrollController,
+    required this.currentUserId,
+    required this.authorName,
+    required this.onChanged,
+  });
+
+  final app_data.FeedRepository repository;
+  final _FeedItemData item;
+  final ScrollController scrollController;
+  final String? currentUserId;
+  final String authorName;
+  final Future<void> Function() onChanged;
+
+  @override
+  State<_FeedCommentsSheet> createState() => _FeedCommentsSheetState();
+}
+
+class _FeedCommentsSheetState extends State<_FeedCommentsSheet> {
+  final TextEditingController _bodyController = TextEditingController();
+  List<app_data.RemoteFeedComment> _comments = const [];
+  bool _loading = true;
+  bool _failed = false;
+  bool _submitting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadComments();
+  }
+
+  @override
+  void dispose() {
+    _bodyController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadComments() async {
+    setState(() {
+      _loading = true;
+      _failed = false;
+    });
+
+    try {
+      final comments = await widget.repository.fetchFeedComments(
+        postId: widget.item.id,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _comments = comments;
+        _loading = false;
+      });
+    } catch (error, stackTrace) {
+      debugPrint('Supabase feed comments fetch failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _comments = const [];
+        _loading = false;
+        _failed = true;
+      });
+    }
+  }
+
+  Future<void> _submitComment() async {
+    final userId = widget.currentUserId;
+    if (userId == null) {
+      Navigator.of(context).pop();
+      _openAuthScreen(context);
+      return;
+    }
+
+    final body = _bodyController.text.trim();
+    if (body.isEmpty || _submitting) {
+      return;
+    }
+
+    setState(() {
+      _submitting = true;
+    });
+
+    try {
+      final comment = await widget.repository.createFeedComment(
+        postId: widget.item.id,
+        userId: userId,
+        authorName: widget.authorName,
+        body: body,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _comments = [..._comments, comment];
+        _bodyController.clear();
+        _submitting = false;
+        _failed = false;
+      });
+      await widget.onChanged();
+    } catch (error, stackTrace) {
+      debugPrint('Supabase feed comment create failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _submitting = false;
+      });
+      _showFeedCommentFailedNotice(context);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Align(
+      alignment: Alignment.bottomCenter,
+      child: ConstrainedBox(
+        constraints:
+            const BoxConstraints(maxWidth: CloudLayout.maxContentWidth),
+        child: Container(
+          decoration: const BoxDecoration(
+            color: CloudColors.background,
+            borderRadius: BorderRadius.vertical(
+              top: Radius.circular(CloudRadius.headerSheet),
+            ),
+          ),
+          child: SafeArea(
+            top: false,
+            child: Column(
+              children: [
+                Expanded(
+                  child: ListView(
+                    controller: widget.scrollController,
+                    padding: const EdgeInsets.fromLTRB(20, 12, 20, 18),
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 42,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: CloudColors.textSecondary.withValues(
+                              alpha: 0.22,
+                            ),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 18),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '댓글',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .headlineMedium
+                                  ?.copyWith(
+                                    color: CloudColors.textPrimary,
+                                    fontSize: 26,
+                                    height: 1.1,
+                                    letterSpacing: 0,
+                                  ),
+                            ),
+                          ),
+                          Text(
+                            '${_comments.length}',
+                            style:
+                                Theme.of(context).textTheme.bodySmall?.copyWith(
+                                      color: CloudColors.textSecondary,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w800,
+                                      letterSpacing: 0,
+                                    ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        widget.item.cloudName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                              color: CloudColors.textSecondary,
+                              fontSize: 13,
+                              letterSpacing: 0,
+                            ),
+                      ),
+                      const SizedBox(height: 18),
+                      if (_loading)
+                        const _FeedCommentsLoadingState()
+                      else if (_failed)
+                        _FeedCommentsRetryState(onRetry: _loadComments)
+                      else if (_comments.isEmpty)
+                        const _FeedCommentsEmptyState()
+                      else
+                        for (final comment in _comments) ...[
+                          _FeedCommentTile(comment: comment),
+                          if (comment.id != _comments.last.id)
+                            const SizedBox(height: 10),
+                        ],
+                    ],
+                  ),
+                ),
+                _FeedCommentInputBar(
+                  controller: _bodyController,
+                  signedIn: widget.currentUserId != null,
+                  submitting: _submitting,
+                  onSubmit: _submitComment,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FeedCommentTile extends StatelessWidget {
+  const _FeedCommentTile({required this.comment});
+
+  final app_data.RemoteFeedComment comment;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(13, 11, 13, 12),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.72),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.88)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '${comment.authorName} · ${_relativeFeedTime(comment.createdAt)}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: CloudColors.textSecondary,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0,
+                ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            comment.body,
+            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: CloudColors.textPrimary,
+                  fontSize: 13.5,
+                  height: 1.45,
+                  fontWeight: FontWeight.w500,
+                  letterSpacing: 0,
+                ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FeedCommentsLoadingState extends StatelessWidget {
+  const _FeedCommentsLoadingState();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Padding(
+      padding: EdgeInsets.symmetric(vertical: 28),
+      child: Center(
+        child: SizedBox(
+          width: 24,
+          height: 24,
+          child: CircularProgressIndicator(strokeWidth: 2.4),
+        ),
+      ),
+    );
+  }
+}
+
+class _FeedCommentsRetryState extends StatelessWidget {
+  const _FeedCommentsRetryState({required this.onRetry});
+
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Column(
+        children: [
+          const SizedBox(height: 18),
+          Text(
+            '댓글을 불러오지 못했어요.',
+            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: CloudColors.textSecondary,
+                  fontSize: 13,
+                  letterSpacing: 0,
+                ),
+          ),
+          const SizedBox(height: 12),
+          OutlinedButton(
+            onPressed: onRetry,
+            child: const Text('다시 불러오기'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FeedCommentsEmptyState extends StatelessWidget {
+  const _FeedCommentsEmptyState();
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 28),
+      child: Text(
+        '아직 댓글이 없어요.',
+        textAlign: TextAlign.center,
+        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+              color: CloudColors.textSecondary,
+              fontSize: 13,
+              letterSpacing: 0,
+            ),
+      ),
+    );
+  }
+}
+
+class _FeedCommentInputBar extends StatelessWidget {
+  const _FeedCommentInputBar({
+    required this.controller,
+    required this.signedIn,
+    required this.submitting,
+    required this.onSubmit,
+  });
+
+  final TextEditingController controller;
+  final bool signedIn;
+  final bool submitting;
+  final VoidCallback onSubmit;
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.82),
+        border: Border(
+          top: BorderSide(
+            color: CloudColors.textSecondary.withValues(alpha: 0.12),
+          ),
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            Expanded(
+              child: TextField(
+                controller: controller,
+                enabled: signedIn && !submitting,
+                minLines: 1,
+                maxLines: 3,
+                textInputAction: TextInputAction.send,
+                onSubmitted: (_) => onSubmit(),
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: CloudColors.textPrimary,
+                      fontSize: 14,
+                      height: 1.35,
+                      letterSpacing: 0,
+                    ),
+                decoration: InputDecoration(
+                  hintText: signedIn ? '댓글 달기' : '로그인 후 댓글 달기',
+                  hintStyle: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: CloudColors.textSecondary.withValues(
+                          alpha: 0.72,
+                        ),
+                        fontSize: 13,
+                        letterSpacing: 0,
+                      ),
+                  filled: true,
+                  fillColor: CloudColors.background.withValues(alpha: 0.92),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(18),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            IconButton.filled(
+              onPressed: submitting ? null : onSubmit,
+              style: IconButton.styleFrom(
+                backgroundColor: CloudColors.accent,
+                foregroundColor: Colors.white,
+                disabledBackgroundColor:
+                    CloudColors.accent.withValues(alpha: 0.34),
+              ),
+              icon: submitting
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(Icons.send_rounded, size: 18),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _FeedPostCard extends StatelessWidget {
   const _FeedPostCard({
     required this.item,
@@ -7803,6 +9735,7 @@ class _FeedPostCard extends StatelessWidget {
     required this.likeCount,
     required this.pulsing,
     required this.onLike,
+    required this.onComment,
     this.onEdit,
   });
 
@@ -7811,6 +9744,7 @@ class _FeedPostCard extends StatelessWidget {
   final int likeCount;
   final bool pulsing;
   final VoidCallback onLike;
+  final VoidCallback onComment;
   final VoidCallback? onEdit;
 
   @override
@@ -7836,28 +9770,21 @@ class _FeedPostCard extends StatelessWidget {
               top: Radius.circular(20),
             ),
             child: AspectRatio(
-              aspectRatio: 1.28,
+              aspectRatio: _feedImageAspectRatio,
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  if (item.photoDataUrl == null)
-                    CustomPaint(
+                  _SkyPhotoImage(
+                    source: item.photoDataUrl,
+                    fit: BoxFit.cover,
+                    alignment: _feedCropAlignment(item.cropX, item.cropY),
+                    fallback: CustomPaint(
                       painter: _FeedCloudPainter(
                         accentColor: item.color,
                         drawingType: item.drawingType,
                       ),
-                    )
-                  else
-                    Image.network(
-                      item.photoDataUrl!,
-                      fit: BoxFit.cover,
-                      errorBuilder: (context, error, stackTrace) => CustomPaint(
-                        painter: _FeedCloudPainter(
-                          accentColor: item.color,
-                          drawingType: item.drawingType,
-                        ),
-                      ),
                     ),
+                  ),
                   DecoratedBox(
                     decoration: BoxDecoration(
                       gradient: LinearGradient(
@@ -7905,7 +9832,7 @@ class _FeedPostCard extends StatelessWidget {
                   children: [
                     Expanded(
                       child: Text(
-                        '${item.authorRegion} · ${item.createdAt}',
+                        '${item.authorName} · ${item.authorRegion} · ${item.createdAt}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: Theme.of(context).textTheme.bodySmall?.copyWith(
@@ -7920,6 +9847,11 @@ class _FeedPostCard extends StatelessWidget {
                       _FeedEditButton(onTap: onEdit!),
                       const SizedBox(width: 6),
                     ],
+                    _FeedCommentButton(
+                      commentCount: item.commentCount,
+                      onTap: onComment,
+                    ),
+                    const SizedBox(width: 6),
                     _FeedLikeButton(
                       liked: liked,
                       likeCount: likeCount,
@@ -7989,6 +9921,51 @@ class _FeedEditButton extends StatelessWidget {
                       color: CloudColors.accent,
                       fontSize: 11,
                       fontWeight: FontWeight.w800,
+                      letterSpacing: 0,
+                    ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FeedCommentButton extends StatelessWidget {
+  const _FeedCommentButton({
+    required this.commentCount,
+    required this.onTap,
+  });
+
+  final int commentCount;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: CloudColors.accent.withValues(alpha: 0.1),
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.mode_comment_rounded,
+                size: 14,
+                color: CloudColors.accent,
+              ),
+              const SizedBox(width: 4),
+              Text(
+                '$commentCount',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: CloudColors.textPrimary,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
                       letterSpacing: 0,
                     ),
               ),

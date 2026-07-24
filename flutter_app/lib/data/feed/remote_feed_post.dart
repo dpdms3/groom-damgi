@@ -15,6 +15,8 @@ class RemoteFeedPost {
     this.likeCount = 0,
     this.likedByMe = false,
     this.isHidden = false,
+    this.cropX = 0,
+    this.cropY = 0,
   });
 
   factory RemoteFeedPost.fromJson(Map<String, Object?> json) {
@@ -33,6 +35,8 @@ class RemoteFeedPost {
       likeCount: _readInt(json['like_count']) ?? 0,
       likedByMe: json['liked_by_me'] as bool? ?? false,
       isHidden: json['is_hidden'] as bool? ?? false,
+      cropX: _readDouble(json['crop_x']) ?? 0,
+      cropY: _readDouble(json['crop_y']) ?? 0,
       createdAt: _readDate(json['created_at']),
       updatedAt: _readDate(json['updated_at']),
     );
@@ -51,6 +55,8 @@ class RemoteFeedPost {
   final int likeCount;
   final bool likedByMe;
   final bool isHidden;
+  final double cropX;
+  final double cropY;
   final DateTime createdAt;
   final DateTime updatedAt;
 
@@ -59,11 +65,14 @@ class RemoteFeedPost {
       'user_id': userId,
       'caption': caption,
       'image_path': imagePath,
+      'author_name': authorName,
       'cloud_type': cloudType,
       'cloud_name': cloudName,
       'location_label': locationLabel,
       'score_total': scoreTotal,
       'is_hidden': false,
+      'crop_x': cropX,
+      'crop_y': cropY,
       'updated_at': updatedAt.toIso8601String(),
     };
   }
@@ -102,6 +111,19 @@ int? _readInt(Object? value) {
   }
   if (value is num) {
     return value.toInt();
+  }
+  return null;
+}
+
+double? _readDouble(Object? value) {
+  if (value is double) {
+    return value;
+  }
+  if (value is int) {
+    return value.toDouble();
+  }
+  if (value is num) {
+    return value.toDouble();
   }
   return null;
 }

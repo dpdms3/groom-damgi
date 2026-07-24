@@ -96,6 +96,8 @@ void main() {
         sharedAt: DateTime(2026, 7, 15, 18),
         ownerId: 'user-1',
         caption: '첫 번째 하늘',
+        cropX: -0.25,
+        cropY: 0.4,
       );
       final secondShare = shareCaptureToFeed(
         currentState: firstShare,
@@ -103,14 +105,50 @@ void main() {
         sharedAt: DateTime(2026, 7, 15, 19),
         ownerId: 'user-1',
         caption: '두 번째 하늘',
+        cropX: 0.55,
+        cropY: -0.35,
       );
 
       expect(secondShare.sharedFeedPosts, hasLength(1));
       expect(
           secondShare.sharedFeedPosts.single.sourceCaptureId, secondCapture.id);
       expect(secondShare.sharedFeedPosts.single.caption, '두 번째 하늘');
+      expect(secondShare.sharedFeedPosts.single.cropX, 0.55);
+      expect(secondShare.sharedFeedPosts.single.cropY, -0.35);
       expect(secondShare.sharedFeedPosts.single.id,
           firstShare.sharedFeedPosts.single.id);
+    });
+
+    test('updates feed post text without changing the source capture', () {
+      final capture = _capture(
+        id: 'capture-feed-text',
+        cloudType: CloudType.cumulus,
+        cloudName: '뭉게구름',
+      );
+      final shared = shareCaptureToFeed(
+        currentState: AppState.empty(),
+        capture: capture,
+        sharedAt: DateTime(2026, 7, 15, 18),
+        ownerId: 'user-1',
+        authorName: '예은',
+        caption: '처음 쓴 말',
+        cropX: 0.2,
+        cropY: -0.45,
+      );
+
+      final updated = updateSharedFeedPostText(
+        currentState: shared,
+        ownerId: 'user-1',
+        caption: '수정한 말',
+        authorName: '구름담기',
+      );
+
+      expect(updated.sharedFeedPosts, hasLength(1));
+      expect(updated.sharedFeedPosts.single.sourceCaptureId, capture.id);
+      expect(updated.sharedFeedPosts.single.caption, '수정한 말');
+      expect(updated.sharedFeedPosts.single.authorName, '구름담기');
+      expect(updated.sharedFeedPosts.single.cropX, 0.2);
+      expect(updated.sharedFeedPosts.single.cropY, -0.45);
     });
   });
 
@@ -121,11 +159,43 @@ void main() {
         'user_id': 'user-1',
         'caption': '원격 피드',
         'image_path': 'user-1/feed_capture-123.jpg',
+        'crop_x': -0.5,
+        'crop_y': 0.75,
         'created_at': '2026-07-15T18:00:00Z',
         'updated_at': '2026-07-15T18:00:00Z',
       });
 
       expect(post.sourceCaptureId, 'capture-123');
+      expect(post.cropX, -0.5);
+      expect(post.cropY, 0.75);
+      expect(post.toUpsertJson()['crop_x'], -0.5);
+      expect(post.toUpsertJson()['crop_y'], 0.75);
+    });
+  });
+
+  group('RemoteFeedComment', () {
+    test('parses json and creates insert payload', () {
+      final comment = RemoteFeedComment.fromJson({
+        'id': 'comment-1',
+        'post_id': 'post-1',
+        'user_id': 'user-1',
+        'author_name': '예은',
+        'body': '하늘이 예뻐요',
+        'is_hidden': false,
+        'created_at': '2026-07-15T18:10:00Z',
+        'updated_at': '2026-07-15T18:10:00Z',
+      });
+
+      expect(comment.id, 'comment-1');
+      expect(comment.postId, 'post-1');
+      expect(comment.userId, 'user-1');
+      expect(comment.authorName, '예은');
+      expect(comment.body, '하늘이 예뻐요');
+      expect(comment.isHidden, isFalse);
+      expect(comment.toInsertJson()['post_id'], 'post-1');
+      expect(comment.toInsertJson()['user_id'], 'user-1');
+      expect(comment.toInsertJson()['body'], '하늘이 예뻐요');
+      expect(comment.toInsertJson()['is_hidden'], isFalse);
     });
   });
 }

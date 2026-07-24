@@ -43,7 +43,18 @@ class SupabaseAppService {
 
   String? get currentUserId => client?.auth.currentUser?.id;
 
-  Future<SupabaseConnectionResult> initializeAnonymousAuth() async {
+  String? get currentUserEmail => client?.auth.currentUser?.email;
+
+  String? get currentUserDisplayName {
+    final value = client?.auth.currentUser?.userMetadata?['display_name'];
+    if (value is! String) {
+      return null;
+    }
+    final trimmed = value.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  Future<SupabaseConnectionResult> initializeAuth() async {
     if (!isConfigured) {
       return const SupabaseConnectionResult(
         status: SupabaseConnectionStatus.disabled,
@@ -59,9 +70,6 @@ class SupabaseAppService {
       _initialized = true;
 
       final auth = Supabase.instance.client.auth;
-      if (auth.currentSession == null) {
-        await auth.signInAnonymously();
-      }
 
       return SupabaseConnectionResult(
         status: SupabaseConnectionStatus.ready,
@@ -69,7 +77,102 @@ class SupabaseAppService {
       );
     } catch (error, stackTrace) {
       _initialized = false;
-      debugPrint('Supabase anonymous auth failed: $error');
+      debugPrint('Supabase auth initialization failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      return SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.failed,
+        message: error.toString(),
+      );
+    }
+  }
+
+  Future<SupabaseConnectionResult> signInWithPassword({
+    required String email,
+    required String password,
+  }) async {
+    final auth = client?.auth;
+    if (auth == null) {
+      return const SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.disabled,
+        message: 'Supabase URL/API key is not configured.',
+      );
+    }
+
+    try {
+      await auth.signInWithPassword(
+        email: email,
+        password: password,
+      );
+      return SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.ready,
+        userId: auth.currentUser?.id,
+      );
+    } catch (error, stackTrace) {
+      debugPrint('Supabase password sign in failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      return SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.failed,
+        message: error.toString(),
+      );
+    }
+  }
+
+  Future<SupabaseConnectionResult> signUpWithPassword({
+    required String email,
+    required String password,
+  }) async {
+    final auth = client?.auth;
+    if (auth == null) {
+      return const SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.disabled,
+        message: 'Supabase URL/API key is not configured.',
+      );
+    }
+
+    try {
+      await auth.signUp(
+        email: email,
+        password: password,
+      );
+      return SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.ready,
+        userId: auth.currentUser?.id,
+      );
+    } catch (error, stackTrace) {
+      debugPrint('Supabase password sign up failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      return SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.failed,
+        message: error.toString(),
+      );
+    }
+  }
+
+  Future<void> signOut() async {
+    await client?.auth.signOut();
+  }
+
+  Future<SupabaseConnectionResult> updateDisplayName(String displayName) async {
+    final auth = client?.auth;
+    if (auth == null) {
+      return const SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.disabled,
+        message: 'Supabase URL/API key is not configured.',
+      );
+    }
+
+    try {
+      await auth.updateUser(
+        UserAttributes(
+          data: {'display_name': displayName.trim()},
+        ),
+      );
+      return SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.ready,
+        userId: auth.currentUser?.id,
+      );
+    } catch (error, stackTrace) {
+      debugPrint('Supabase display name update failed: $error');
       debugPrintStack(stackTrace: stackTrace);
       return SupabaseConnectionResult(
         status: SupabaseConnectionStatus.failed,
