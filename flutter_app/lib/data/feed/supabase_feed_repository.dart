@@ -6,6 +6,17 @@ import 'feed_repository.dart';
 import 'remote_feed_comment.dart';
 import 'remote_feed_post.dart';
 
+DateTime _dateOnlyFrom(DateTime date) {
+  return DateTime(date.year, date.month, date.day);
+}
+
+String _formatDateOnly(DateTime date) {
+  final value = _dateOnlyFrom(date);
+  final month = value.month.toString().padLeft(2, '0');
+  final day = value.day.toString().padLeft(2, '0');
+  return '${value.year}-$month-$day';
+}
+
 class SupabaseFeedRepository implements FeedRepository {
   const SupabaseFeedRepository({
     required SupabaseClient client,
@@ -30,11 +41,14 @@ class SupabaseFeedRepository implements FeedRepository {
   }
 
   @override
-  Future<List<RemoteFeedPost>> fetchPublicFeed() async {
+  Future<List<RemoteFeedPost>> fetchPublicFeed({
+    required DateTime feedDate,
+  }) async {
     final rows = await _client
         .from(feedTable)
         .select()
         .eq('is_hidden', false)
+        .eq('feed_date', _formatDateOnly(feedDate))
         .order('updated_at', ascending: false);
 
     return rows
@@ -47,11 +61,13 @@ class SupabaseFeedRepository implements FeedRepository {
   @override
   Future<RemoteFeedPost?> fetchMyFeedPost({
     required String userId,
+    required DateTime feedDate,
   }) async {
     final row = await _client
         .from(feedTable)
         .select()
         .eq('user_id', userId)
+        .eq('feed_date', _formatDateOnly(feedDate))
         .maybeSingle();
 
     if (row == null) {
@@ -63,6 +79,7 @@ class SupabaseFeedRepository implements FeedRepository {
   @override
   Future<RemoteFeedPost> upsertMyFeedPost({
     required String userId,
+    required DateTime feedDate,
     required String imagePath,
     required String caption,
     required String authorName,
@@ -79,6 +96,7 @@ class SupabaseFeedRepository implements FeedRepository {
       userId: userId,
       caption: caption,
       imagePath: imagePath,
+      feedDate: _dateOnlyFrom(feedDate),
       authorName: authorName,
       cloudType: cloudType,
       cloudName: cloudName,
@@ -94,7 +112,7 @@ class SupabaseFeedRepository implements FeedRepository {
         .from(feedTable)
         .upsert(
           post.toUpsertJson(),
-          onConflict: 'user_id',
+          onConflict: 'user_id,feed_date',
         )
         .select()
         .single();
@@ -105,6 +123,7 @@ class SupabaseFeedRepository implements FeedRepository {
   @override
   Future<RemoteFeedPost?> updateMyFeedPostText({
     required String userId,
+    required DateTime feedDate,
     required String caption,
     required String authorName,
   }) async {
@@ -116,6 +135,7 @@ class SupabaseFeedRepository implements FeedRepository {
           'updated_at': DateTime.now().toUtc().toIso8601String(),
         })
         .eq('user_id', userId)
+        .eq('feed_date', _formatDateOnly(feedDate))
         .select()
         .maybeSingle();
 

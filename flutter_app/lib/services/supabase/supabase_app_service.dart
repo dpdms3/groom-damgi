@@ -148,6 +148,33 @@ class SupabaseAppService {
     }
   }
 
+  Future<SupabaseConnectionResult> sendPasswordResetEmail({
+    required String email,
+  }) async {
+    final auth = client?.auth;
+    if (auth == null) {
+      return const SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.disabled,
+        message: 'Supabase URL/API key is not configured.',
+      );
+    }
+
+    try {
+      await auth.resetPasswordForEmail(email.trim());
+      return SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.ready,
+        userId: auth.currentUser?.id,
+      );
+    } catch (error, stackTrace) {
+      debugPrint('Supabase password reset email failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      return SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.failed,
+        message: error.toString(),
+      );
+    }
+  }
+
   Future<void> signOut() async {
     await client?.auth.signOut();
   }
@@ -173,6 +200,48 @@ class SupabaseAppService {
       );
     } catch (error, stackTrace) {
       debugPrint('Supabase display name update failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      return SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.failed,
+        message: error.toString(),
+      );
+    }
+  }
+
+  Future<SupabaseConnectionResult> updatePassword({
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    final auth = client?.auth;
+    if (auth == null) {
+      return const SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.disabled,
+        message: 'Supabase URL/API key is not configured.',
+      );
+    }
+
+    final email = currentUserEmail;
+    if (email == null || email.trim().isEmpty) {
+      return const SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.failed,
+        message: 'Email is required to update password.',
+      );
+    }
+
+    try {
+      await auth.signInWithPassword(
+        email: email.trim(),
+        password: currentPassword,
+      );
+      await auth.updateUser(
+        UserAttributes(password: newPassword),
+      );
+      return SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.ready,
+        userId: auth.currentUser?.id,
+      );
+    } catch (error, stackTrace) {
+      debugPrint('Supabase password update failed: $error');
       debugPrintStack(stackTrace: stackTrace);
       return SupabaseConnectionResult(
         status: SupabaseConnectionStatus.failed,

@@ -33,6 +33,68 @@ void main() {
       expect(withSecond.badgeProgress['lookalike_cloud']?.earned, isTrue);
     });
 
+    test('tracks newly earned badges as unseen until they are cleared', () {
+      final state = recordSkyCapture(
+        currentState: AppState.empty(),
+        capture: _capture(
+          id: 'capture-new-badges',
+          cloudType: CloudType.cumulus,
+          cloudName: '뭉게구름',
+        ),
+      );
+
+      expect(state.unseenBadgeIds, containsAll(['first_sky', 'first_collect']));
+
+      final cleared = clearUnseenBadges(
+        currentState: state,
+        badgeIds: ['first_sky'],
+      );
+      expect(cleared.unseenBadgeIds, isNot(contains('first_sky')));
+      expect(cleared.unseenBadgeIds, contains('first_collect'));
+
+      final fullyCleared = clearUnseenBadges(currentState: cleared);
+      expect(fullyCleared.unseenBadgeIds, isEmpty);
+    });
+
+    test('tracks newly captured cloud cards as unseen until they are cleared',
+        () {
+      final withFirst = recordSkyCapture(
+        currentState: AppState.empty(),
+        capture: _capture(
+          id: 'capture-new-cloud-card',
+          cloudType: CloudType.cumulus,
+          cloudName: '뭉게구름',
+        ),
+      );
+      final withSecond = recordSkyCapture(
+        currentState: withFirst,
+        capture: _capture(
+          id: 'capture-new-cloud-card-repeat',
+          cloudType: CloudType.cumulus,
+          cloudName: '뭉게구름',
+        ),
+      );
+      final withThird = recordSkyCapture(
+        currentState: withSecond,
+        capture: _capture(
+          id: 'capture-new-cloud-card-sunset',
+          cloudType: CloudType.sunset,
+          cloudName: '노을하늘',
+        ),
+      );
+
+      expect(withSecond.unseenCloudTypeNames, ['cumulus']);
+      expect(
+          withThird.unseenCloudTypeNames, containsAll(['cumulus', 'sunset']));
+
+      final cleared = clearUnseenCloudTypes(
+        currentState: withThird,
+        cloudTypeNames: ['cumulus'],
+      );
+      expect(cleared.unseenCloudTypeNames, isNot(contains('cumulus')));
+      expect(cleared.unseenCloudTypeNames, contains('sunset'));
+    });
+
     test('keeps analysis fields through json and storage round trip', () async {
       final capture = _capture(
         id: 'capture-analysis',
@@ -60,6 +122,8 @@ void main() {
       expect(restoredCapture.description, capture.description);
       expect(restoredCapture.score.total, 92);
       expect(restored.badgeProgress['first_sky']?.earned, isTrue);
+      expect(restored.unseenBadgeIds, contains('first_sky'));
+      expect(restored.unseenCloudTypeNames, contains('sunset'));
     });
   });
 
@@ -78,7 +142,7 @@ void main() {
       expect(state.sharedFeedPosts, isEmpty);
     });
 
-    test('creates or updates one feed post per user', () {
+    test('creates or updates one feed post per user per day', () {
       final firstCapture = _capture(
         id: 'capture-feed-first',
         cloudType: CloudType.cumulus,
@@ -95,6 +159,7 @@ void main() {
         capture: firstCapture,
         sharedAt: DateTime(2026, 7, 15, 18),
         ownerId: 'user-1',
+        feedDate: DateTime(2026, 7, 15),
         caption: '첫 번째 하늘',
         cropX: -0.25,
         cropY: 0.4,
@@ -104,6 +169,7 @@ void main() {
         capture: secondCapture,
         sharedAt: DateTime(2026, 7, 15, 19),
         ownerId: 'user-1',
+        feedDate: DateTime(2026, 7, 15),
         caption: '두 번째 하늘',
         cropX: 0.55,
         cropY: -0.35,
@@ -113,10 +179,26 @@ void main() {
       expect(
           secondShare.sharedFeedPosts.single.sourceCaptureId, secondCapture.id);
       expect(secondShare.sharedFeedPosts.single.caption, '두 번째 하늘');
+      expect(
+          secondShare.sharedFeedPosts.single.feedDate, DateTime(2026, 7, 15));
       expect(secondShare.sharedFeedPosts.single.cropX, 0.55);
       expect(secondShare.sharedFeedPosts.single.cropY, -0.35);
       expect(secondShare.sharedFeedPosts.single.id,
           firstShare.sharedFeedPosts.single.id);
+
+      final nextDayShare = shareCaptureToFeed(
+        currentState: secondShare,
+        capture: firstCapture,
+        sharedAt: DateTime(2026, 7, 16, 8),
+        ownerId: 'user-1',
+        feedDate: DateTime(2026, 7, 16),
+        caption: '다음 날 하늘',
+      );
+
+      expect(nextDayShare.sharedFeedPosts, hasLength(2));
+      expect(nextDayShare.sharedFeedPosts.first.caption, '다음 날 하늘');
+      expect(
+          nextDayShare.sharedFeedPosts.first.feedDate, DateTime(2026, 7, 16));
     });
 
     test('updates feed post text without changing the source capture', () {
@@ -130,6 +212,7 @@ void main() {
         capture: capture,
         sharedAt: DateTime(2026, 7, 15, 18),
         ownerId: 'user-1',
+        feedDate: DateTime(2026, 7, 15),
         authorName: '예은',
         caption: '처음 쓴 말',
         cropX: 0.2,
@@ -139,6 +222,7 @@ void main() {
       final updated = updateSharedFeedPostText(
         currentState: shared,
         ownerId: 'user-1',
+        feedDate: DateTime(2026, 7, 15),
         caption: '수정한 말',
         authorName: '구름담기',
       );
@@ -159,6 +243,7 @@ void main() {
         'user_id': 'user-1',
         'caption': '원격 피드',
         'image_path': 'user-1/feed_capture-123.jpg',
+        'feed_date': '2026-07-15',
         'crop_x': -0.5,
         'crop_y': 0.75,
         'created_at': '2026-07-15T18:00:00Z',
@@ -166,10 +251,12 @@ void main() {
       });
 
       expect(post.sourceCaptureId, 'capture-123');
+      expect(post.feedDate, DateTime(2026, 7, 15));
       expect(post.cropX, -0.5);
       expect(post.cropY, 0.75);
       expect(post.toUpsertJson()['crop_x'], -0.5);
       expect(post.toUpsertJson()['crop_y'], 0.75);
+      expect(post.toUpsertJson()['feed_date'], '2026-07-15');
     });
   });
 

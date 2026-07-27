@@ -1,24 +1,27 @@
 class FeedPost {
-  const FeedPost({
+  FeedPost({
     required this.id,
     required this.sourceCaptureId,
     required this.createdAt,
     required this.caption,
+    DateTime? feedDate,
     this.ownerId = 'local-current-user',
     this.authorName = '나',
     this.likeCount = 0,
     this.likedByMe = false,
     this.cropX = 0,
     this.cropY = 0,
-  });
+  }) : feedDate = feedDate ?? _dateOnlyFrom(createdAt);
 
   factory FeedPost.fromJson(Map<String, Object?> json) {
+    final createdAt = DateTime.tryParse(json['createdAt'] as String? ?? '') ??
+        DateTime.fromMillisecondsSinceEpoch(0);
     return FeedPost(
       id: json['id'] as String? ?? '',
       sourceCaptureId: json['sourceCaptureId'] as String? ?? '',
-      createdAt: DateTime.tryParse(json['createdAt'] as String? ?? '') ??
-          DateTime.fromMillisecondsSinceEpoch(0),
+      createdAt: createdAt,
       caption: json['caption'] as String? ?? '',
+      feedDate: _readDateOnly(json['feedDate']) ?? _dateOnlyFrom(createdAt),
       ownerId: json['ownerId'] as String? ?? 'local-current-user',
       authorName: json['authorName'] as String? ?? '나',
       likeCount: json['likeCount'] as int? ?? 0,
@@ -31,6 +34,7 @@ class FeedPost {
   final String id;
   final String sourceCaptureId;
   final DateTime createdAt;
+  final DateTime feedDate;
   final String caption;
   final String ownerId;
   final String authorName;
@@ -42,6 +46,7 @@ class FeedPost {
   FeedPost copyWith({
     String? sourceCaptureId,
     DateTime? createdAt,
+    DateTime? feedDate,
     String? caption,
     String? ownerId,
     String? authorName,
@@ -54,6 +59,7 @@ class FeedPost {
       id: id,
       sourceCaptureId: sourceCaptureId ?? this.sourceCaptureId,
       createdAt: createdAt ?? this.createdAt,
+      feedDate: feedDate ?? this.feedDate,
       caption: caption ?? this.caption,
       ownerId: ownerId ?? this.ownerId,
       authorName: authorName ?? this.authorName,
@@ -69,6 +75,7 @@ class FeedPost {
       'id': id,
       'sourceCaptureId': sourceCaptureId,
       'createdAt': createdAt.toIso8601String(),
+      'feedDate': _formatDateOnly(feedDate),
       'caption': caption,
       'ownerId': ownerId,
       'authorName': authorName,
@@ -78,6 +85,27 @@ class FeedPost {
       'cropY': cropY,
     };
   }
+}
+
+DateTime _dateOnlyFrom(DateTime date) {
+  return DateTime(date.year, date.month, date.day);
+}
+
+DateTime? _readDateOnly(Object? value) {
+  if (value is! String || value.isEmpty) {
+    return null;
+  }
+  final date = DateTime.tryParse(value);
+  if (date == null) {
+    return null;
+  }
+  return _dateOnlyFrom(date);
+}
+
+String _formatDateOnly(DateTime date) {
+  final month = date.month.toString().padLeft(2, '0');
+  final day = date.day.toString().padLeft(2, '0');
+  return '${date.year}-$month-$day';
 }
 
 double? _readDouble(Object? value) {

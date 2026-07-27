@@ -8,6 +8,8 @@ class AppState {
     required this.captures,
     required this.badgeProgress,
     required this.sharedFeedPosts,
+    this.unseenBadgeIds = const [],
+    this.unseenCloudTypeNames = const [],
   });
 
   factory AppState.empty() {
@@ -22,6 +24,8 @@ class AppState {
     final capturesJson = json['captures'];
     final badgesJson = json['badgeProgress'];
     final sharedFeedPostsJson = json['sharedFeedPosts'];
+    final unseenBadgeIdsJson = json['unseenBadgeIds'];
+    final unseenCloudTypeNamesJson = json['unseenCloudTypeNames'];
 
     return AppState(
       captures: capturesJson is List
@@ -47,12 +51,28 @@ class AppState {
               .where((post) => post.id.isNotEmpty)
               .toList(growable: false)
           : const [],
+      unseenBadgeIds: unseenBadgeIdsJson is List
+          ? unseenBadgeIdsJson
+              .whereType<String>()
+              .where((id) => id.isNotEmpty)
+              .toSet()
+              .toList(growable: false)
+          : const [],
+      unseenCloudTypeNames: unseenCloudTypeNamesJson is List
+          ? unseenCloudTypeNamesJson
+              .whereType<String>()
+              .where((name) => name.isNotEmpty)
+              .toSet()
+              .toList(growable: false)
+          : const [],
     );
   }
 
   final List<SkyCapture> captures;
   final Map<String, BadgeProgress> badgeProgress;
   final List<FeedPost> sharedFeedPosts;
+  final List<String> unseenBadgeIds;
+  final List<String> unseenCloudTypeNames;
 
   int get capturedSkyCount => captures.length;
 
@@ -66,11 +86,15 @@ class AppState {
     List<SkyCapture>? captures,
     Map<String, BadgeProgress>? badgeProgress,
     List<FeedPost>? sharedFeedPosts,
+    List<String>? unseenBadgeIds,
+    List<String>? unseenCloudTypeNames,
   }) {
     return AppState(
       captures: captures ?? this.captures,
       badgeProgress: badgeProgress ?? this.badgeProgress,
       sharedFeedPosts: sharedFeedPosts ?? this.sharedFeedPosts,
+      unseenBadgeIds: unseenBadgeIds ?? this.unseenBadgeIds,
+      unseenCloudTypeNames: unseenCloudTypeNames ?? this.unseenCloudTypeNames,
     );
   }
 
@@ -81,6 +105,8 @@ class AppState {
         (key, value) => MapEntry(key, value.toJson()),
       ),
       'sharedFeedPosts': sharedFeedPosts.map((post) => post.toJson()).toList(),
+      'unseenBadgeIds': unseenBadgeIds,
+      'unseenCloudTypeNames': unseenCloudTypeNames,
     };
   }
 }

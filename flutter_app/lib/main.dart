@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -27,9 +28,16 @@ Future<void> main() async {
 
 const _appStorage = LocalAppStorage();
 const _supabaseAppService = SupabaseAppService();
-const CloudAnalysisService _cloudAnalysisService = MockCloudAnalysisService();
 const bool _demoModeEnabled = false;
 const double _feedImageAspectRatio = 4 / 5;
+
+CloudAnalysisService get _cloudAnalysisService {
+  final client = _supabaseAppService.client;
+  if (client == null) {
+    return const MockCloudAnalysisService();
+  }
+  return SupabaseCloudAnalysisService(client: client);
+}
 
 double _normalizedCropValue(double value) => value.clamp(-1.0, 1.0).toDouble();
 
@@ -201,6 +209,11 @@ DateTime _dateOnlyFrom(DateTime date) =>
 
 DateTime _todayDate() => _dateOnlyFrom(DateTime.now());
 
+DateTime _todayFeedDate() {
+  final koreaNow = DateTime.now().toUtc().add(const Duration(hours: 9));
+  return DateTime(koreaNow.year, koreaNow.month, koreaNow.day);
+}
+
 DateTime _currentMonth() {
   final now = DateTime.now();
   return DateTime(now.year, now.month);
@@ -345,11 +358,42 @@ _DexDrawingType _legacyDrawingForCloudType(CloudType type) {
   };
 }
 
-enum _CaptureSaveResult {
+enum _CaptureSaveStatus {
   saved,
   authRequired,
   captureFailed,
+  analysisFailed,
   invalidSkyPhoto,
+}
+
+class _CaptureSaveResult {
+  const _CaptureSaveResult._(
+    this.status, {
+    this.capture,
+    this.newBadgeIds = const <String>[],
+  });
+
+  const _CaptureSaveResult.saved({
+    required app_data.SkyCapture capture,
+    required List<String> newBadgeIds,
+  }) : this._(
+          _CaptureSaveStatus.saved,
+          capture: capture,
+          newBadgeIds: newBadgeIds,
+        );
+
+  static const authRequired =
+      _CaptureSaveResult._(_CaptureSaveStatus.authRequired);
+  static const captureFailed =
+      _CaptureSaveResult._(_CaptureSaveStatus.captureFailed);
+  static const analysisFailed =
+      _CaptureSaveResult._(_CaptureSaveStatus.analysisFailed);
+  static const invalidSkyPhoto =
+      _CaptureSaveResult._(_CaptureSaveStatus.invalidSkyPhoto);
+
+  final _CaptureSaveStatus status;
+  final app_data.SkyCapture? capture;
+  final List<String> newBadgeIds;
 }
 
 Future<_CaptureSaveResult> _recordSkyCapture() async {
@@ -369,10 +413,17 @@ Future<_CaptureSaveResult> _recordSkyCapture() async {
   }
 
   final now = DateTime.now();
-  final analysis = await _cloudAnalysisService.analyze(
-    photoDataUrl: photoDataUrl,
-    capturedAt: now,
-  );
+  final app_data.AiAnalysisResult analysis;
+  try {
+    analysis = await _cloudAnalysisService.analyze(
+      photoDataUrl: photoDataUrl,
+      capturedAt: now,
+    );
+  } catch (error, stackTrace) {
+    debugPrint('Cloud analysis failed: $error');
+    debugPrintStack(stackTrace: stackTrace);
+    return _CaptureSaveResult.analysisFailed;
+  }
   if (!analysis.isSkyPhoto || analysis.cloudType == null) {
     return _CaptureSaveResult.invalidSkyPhoto;
   }
@@ -390,9 +441,55 @@ Future<_CaptureSaveResult> _recordSkyCapture() async {
     currentState: current,
     capture: capture,
   );
+  final newBadgeIds = _newlyEarnedBadgeIds(current, nextState);
   _appState.value = nextState;
   await _persistCurrentUserAppState(nextState);
-  return _CaptureSaveResult.saved;
+  return _CaptureSaveResult.saved(
+    capture: capture,
+    newBadgeIds: newBadgeIds,
+  );
+}
+
+List<String> _newlyEarnedBadgeIds(
+  app_data.AppState previous,
+  app_data.AppState next,
+) {
+  return [
+    for (final entry in next.badgeProgress.entries)
+      if (entry.value.earned &&
+          previous.badgeProgress[entry.key]?.earned != true)
+        entry.key,
+  ];
+}
+
+Future<void> _clearUnseenAchievements([Iterable<String>? badgeIds]) async {
+  final current = _appState.value;
+  final nextState = app_data.clearUnseenBadges(
+    currentState: current,
+    badgeIds: badgeIds,
+  );
+  if (nextState.unseenBadgeIds.length == current.unseenBadgeIds.length) {
+    return;
+  }
+  _appState.value = nextState;
+  if (nextState.unseenBadgeIds.isEmpty) {
+    _clearAchievementNotice();
+  }
+  await _persistCurrentUserAppState(nextState);
+}
+
+Future<void> _clearUnseenCloudTypes([Iterable<CloudType>? cloudTypes]) async {
+  final current = _appState.value;
+  final nextState = app_data.clearUnseenCloudTypes(
+    currentState: current,
+    cloudTypeNames: cloudTypes?.map((type) => type.name),
+  );
+  if (nextState.unseenCloudTypeNames.length ==
+      current.unseenCloudTypeNames.length) {
+    return;
+  }
+  _appState.value = nextState;
+  await _persistCurrentUserAppState(nextState);
 }
 
 bool _hasCapturedPhotoData(String? photoDataUrl) {
@@ -468,13 +565,37 @@ List<app_data.SkyCapture> _shareablePhotoCaptures(app_data.AppState state) {
   return captures;
 }
 
+List<app_data.SkyCapture> _todayShareablePhotoCaptures(
+  app_data.AppState state,
+) {
+  final today = _todayFeedDate();
+  final captures = state.captures
+      .where(
+        (capture) =>
+            capture.photoDataUrl != null &&
+            _dateOnlyFrom(capture.capturedAt) == today,
+      )
+      .toList()
+    ..sort((a, b) => b.capturedAt.compareTo(a.capturedAt));
+  return captures;
+}
+
+app_data.SkyCapture? _latestTodayShareablePhotoCapture(
+  app_data.AppState state,
+) {
+  final captures = _todayShareablePhotoCaptures(state);
+  return captures.isEmpty ? null : captures.first;
+}
+
 List<app_data.FeedPost> _visibleSharedFeedPosts(app_data.AppState state) {
+  final today = _todayFeedDate();
   final posts = [...state.sharedFeedPosts]
     ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
   final ownerIds = <String>{};
   return [
     for (final post in posts)
-      if (ownerIds.add(post.ownerId)) post,
+      if (_dateOnlyFrom(post.feedDate) == today && ownerIds.add(post.ownerId))
+        post,
   ];
 }
 
@@ -537,6 +658,7 @@ Future<bool> _shareCaptureToFeed(
   final authorName = _currentDisplayName();
   final currentState = _appState.value;
   final repository = _remoteFeedRepository();
+  final feedDate = _todayFeedDate();
 
   try {
     final wasEditing = repository == null
@@ -545,6 +667,7 @@ Future<bool> _shareCaptureToFeed(
             capture: capture,
             imagePayload: imagePayload,
             userId: userId,
+            feedDate: feedDate,
             authorName: authorName,
             caption: nextCaption,
             cropX: cropX,
@@ -556,6 +679,7 @@ Future<bool> _shareCaptureToFeed(
       capture: capture,
       sharedAt: DateTime.now(),
       ownerId: userId,
+      feedDate: feedDate,
       authorName: authorName,
       caption: nextCaption,
       cropX: cropX,
@@ -602,6 +726,7 @@ Future<bool> _updateFeedPostTextOnly(
       trimmedCaption.isEmpty ? '마음에 남은 하늘을 피드에 남겼어요.' : trimmedCaption;
   final authorName = _currentDisplayName();
   final currentState = _appState.value;
+  final feedDate = _todayFeedDate();
   final hasLocalPost = _localFeedPost(currentState) != null;
   final repository = _remoteFeedRepository();
 
@@ -614,6 +739,7 @@ Future<bool> _updateFeedPostTextOnly(
     } else {
       final updatedPost = await repository.updateMyFeedPostText(
         userId: userId,
+        feedDate: feedDate,
         caption: nextCaption,
         authorName: authorName,
       );
@@ -630,6 +756,7 @@ Future<bool> _updateFeedPostTextOnly(
       final nextState = app_data.updateSharedFeedPostText(
         currentState: currentState,
         ownerId: userId,
+        feedDate: feedDate,
         caption: nextCaption,
         authorName: authorName,
       );
@@ -658,6 +785,7 @@ Future<bool> _syncCaptureToRemoteFeed({
   required app_data.SkyCapture capture,
   required _FeedImageUploadPayload imagePayload,
   required String userId,
+  required DateTime feedDate,
   required String authorName,
   required String caption,
   required double cropX,
@@ -669,8 +797,11 @@ Future<bool> _syncCaptureToRemoteFeed({
     return wasEditing;
   }
 
-  final remoteWasEditing =
-      await repository.fetchMyFeedPost(userId: userId) != null;
+  final remoteWasEditing = await repository.fetchMyFeedPost(
+        userId: userId,
+        feedDate: feedDate,
+      ) !=
+      null;
   final imagePath = await repository.uploadFeedImage(
     userId: userId,
     fileName: 'feed_${capture.id}.${imagePayload.extension}',
@@ -679,6 +810,7 @@ Future<bool> _syncCaptureToRemoteFeed({
   );
   await repository.upsertMyFeedPost(
     userId: userId,
+    feedDate: feedDate,
     imagePath: imagePath,
     caption: caption,
     authorName: authorName,
@@ -705,7 +837,7 @@ void _openFeedComposeSheet(
   }
 
   final state = _appState.value;
-  final captures = _shareablePhotoCaptures(state);
+  final captures = _todayShareablePhotoCaptures(state);
   if (captures.isEmpty && !editing) {
     _showNoShareableCaptureNotice(context);
     return;
@@ -987,12 +1119,29 @@ class SplashScreen extends StatefulWidget {
 }
 
 class _SplashScreenState extends State<SplashScreen> {
+  Timer? _autoOpenTimer;
   bool _isOpening = false;
 
+  @override
+  void initState() {
+    super.initState();
+    _autoOpenTimer = Timer(
+      const Duration(milliseconds: 1500),
+      _openOpeningScreen,
+    );
+  }
+
+  @override
+  void dispose() {
+    _autoOpenTimer?.cancel();
+    super.dispose();
+  }
+
   void _openOpeningScreen() {
-    if (_isOpening) {
+    if (_isOpening || !mounted) {
       return;
     }
+    _autoOpenTimer?.cancel();
     _isOpening = true;
 
     Navigator.of(context).pushReplacement(
@@ -1300,10 +1449,71 @@ enum CameraEntryPoint {
 
 bool _isCameraRouteOpen = false;
 bool _mainShellMounted = false;
+int _captureDexNoticeSerial = 0;
+int _achievementNoticeSerial = 0;
 
 final ValueNotifier<_MainTab> _activeMainTab = ValueNotifier<_MainTab>(
   _MainTab.dex,
 );
+
+final ValueNotifier<_CaptureDexNotice?> _captureDexNotice =
+    ValueNotifier<_CaptureDexNotice?>(null);
+final ValueNotifier<_AchievementNotice?> _achievementNotice =
+    ValueNotifier<_AchievementNotice?>(null);
+
+class _CaptureDexNotice {
+  const _CaptureDexNotice({
+    required this.serial,
+    required this.captureId,
+    required this.cloudType,
+  });
+
+  final int serial;
+  final String captureId;
+  final CloudType cloudType;
+}
+
+class _AchievementNotice {
+  const _AchievementNotice({
+    required this.serial,
+    required this.badgeIds,
+  });
+
+  final int serial;
+  final List<String> badgeIds;
+}
+
+void _queueCaptureDexNotice(app_data.SkyCapture capture) {
+  _captureDexNotice.value = _CaptureDexNotice(
+    serial: ++_captureDexNoticeSerial,
+    captureId: capture.id,
+    cloudType: _legacyCloudType(capture.cloudType),
+  );
+}
+
+void _clearCaptureDexNotice([_CaptureDexNotice? notice]) {
+  if (notice != null && _captureDexNotice.value?.serial != notice.serial) {
+    return;
+  }
+  _captureDexNotice.value = null;
+}
+
+void _queueAchievementNotice(List<String> badgeIds) {
+  if (badgeIds.isEmpty) {
+    return;
+  }
+  _achievementNotice.value = _AchievementNotice(
+    serial: ++_achievementNoticeSerial,
+    badgeIds: List<String>.unmodifiable(badgeIds),
+  );
+}
+
+void _clearAchievementNotice([_AchievementNotice? notice]) {
+  if (notice != null && _achievementNotice.value?.serial != notice.serial) {
+    return;
+  }
+  _achievementNotice.value = null;
+}
 
 int _mainTabIndex(_MainTab tab) {
   return switch (tab) {
@@ -1357,7 +1567,13 @@ void _pushCamera(BuildContext context, CameraEntryPoint entryPoint) {
 void _completeCameraCapture(
   BuildContext context,
   CameraEntryPoint entryPoint,
+  app_data.SkyCapture capture,
+  List<String> newBadgeIds,
 ) {
+  _queueCaptureDexNotice(capture);
+  _queueAchievementNotice(newBadgeIds);
+  _activeMainTab.value = _MainTab.dex;
+
   switch (entryPoint) {
     case CameraEntryPoint.opening:
       Navigator.of(context).pushAndRemoveUntil(
@@ -1574,14 +1790,49 @@ class _AuthScreenState extends State<AuthScreen> {
       }
       if (signingUp && result.status == SupabaseConnectionStatus.ready) {
         _signingUp = false;
-        _message = '확인 메일을 보냈어요. 메일함에서 인증을 완료한 뒤 로그인해 주세요.';
+        _message = '인증 메일을 보냈어요. 메일함에서 인증을 완료한 뒤 로그인해 주세요.';
         return;
       }
       if (signingUp) {
-        _message = result.message ?? '회원가입하지 못했어요. 이메일과 비밀번호를 확인해 주세요.';
+        _message = '회원가입을 완료하지 못했어요. 메일함의 인증 메일을 확인하거나 이메일과 비밀번호를 다시 확인해 주세요.';
         return;
       }
-      _message = '로그인하지 못했어요. 이메일 인증 전이라면 메일함을 먼저 확인해 주세요.';
+      _message =
+          '로그인하지 못했어요. 이메일이나 비밀번호를 다시 확인해 주세요. 가입 직후라면 메일함에서 인증을 완료해 주세요.';
+    });
+  }
+
+  Future<void> _sendPasswordResetEmail() async {
+    final email = _emailController.text.trim();
+    if (email.isEmpty) {
+      setState(() {
+        _message = '비밀번호를 재설정할 이메일을 먼저 입력해 주세요.';
+      });
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _message = null;
+    });
+
+    final result = await _supabaseAppService.sendPasswordResetEmail(
+      email: email,
+    );
+
+    if (!mounted) {
+      return;
+    }
+
+    setState(() {
+      _busy = false;
+      if (result.status == SupabaseConnectionStatus.ready) {
+        _message = '비밀번호 재설정 메일을 보냈어요. 메일함에서 링크를 확인해 주세요.';
+        return;
+      }
+      _message = result.status == SupabaseConnectionStatus.disabled
+          ? 'Supabase 설정이 없어 비밀번호를 재설정할 수 없어요.'
+          : '비밀번호 재설정 메일을 보내지 못했어요. 이메일을 다시 확인해 주세요.';
     });
   }
 
@@ -1677,6 +1928,16 @@ class _AuthScreenState extends State<AuthScreen> {
                             prefixIcon: Icon(Icons.lock_outline_rounded),
                           ),
                         ),
+                        if (!_signingUp) ...[
+                          const SizedBox(height: 6),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: TextButton(
+                              onPressed: _busy ? null : _sendPasswordResetEmail,
+                              child: const Text('비밀번호를 잊으셨나요?'),
+                            ),
+                          ),
+                        ],
                         if (_message != null) ...[
                           const SizedBox(height: 12),
                           Text(
@@ -2021,13 +2282,295 @@ class _DisplayNameScreenState extends State<DisplayNameScreen> {
   }
 }
 
-class CameraCaptureScreen extends StatelessWidget {
+class PasswordChangeScreen extends StatefulWidget {
+  const PasswordChangeScreen({super.key});
+
+  @override
+  State<PasswordChangeScreen> createState() => _PasswordChangeScreenState();
+}
+
+class _PasswordChangeScreenState extends State<PasswordChangeScreen> {
+  final TextEditingController _currentPasswordController =
+      TextEditingController();
+  final TextEditingController _newPasswordController = TextEditingController();
+  final TextEditingController _confirmPasswordController =
+      TextEditingController();
+  bool _busy = false;
+  String? _message;
+
+  @override
+  void dispose() {
+    _currentPasswordController.dispose();
+    _newPasswordController.dispose();
+    _confirmPasswordController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    final currentPassword = _currentPasswordController.text;
+    final newPassword = _newPasswordController.text;
+    final confirmPassword = _confirmPasswordController.text;
+
+    if (!_isSignedIn) {
+      setState(() {
+        _message = '로그인 후 비밀번호를 변경할 수 있어요.';
+      });
+      return;
+    }
+
+    if (currentPassword.isEmpty || newPassword.length < 6) {
+      setState(() {
+        _message = '현재 비밀번호와 6자 이상 새 비밀번호를 입력해 주세요.';
+      });
+      return;
+    }
+
+    if (newPassword != confirmPassword) {
+      setState(() {
+        _message = '새 비밀번호가 서로 같지 않아요.';
+      });
+      return;
+    }
+
+    if (currentPassword == newPassword) {
+      setState(() {
+        _message = '새 비밀번호는 현재 비밀번호와 다르게 입력해 주세요.';
+      });
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _message = null;
+    });
+
+    final result = await _supabaseAppService.updatePassword(
+      currentPassword: currentPassword,
+      newPassword: newPassword,
+    );
+
+    if (!mounted) {
+      return;
+    }
+
+    if (result.status == SupabaseConnectionStatus.ready) {
+      _syncAuthSession(result);
+      _showPasswordChangedNotice(context);
+      Navigator.of(context).pop();
+      return;
+    }
+
+    setState(() {
+      _busy = false;
+      _message = _passwordUpdateMessage(result);
+    });
+  }
+
+  String _passwordUpdateMessage(SupabaseConnectionResult result) {
+    if (result.status == SupabaseConnectionStatus.disabled) {
+      return 'Supabase 설정이 없어 비밀번호를 변경할 수 없어요.';
+    }
+    final message = result.message?.toLowerCase() ?? '';
+    if (message.contains('invalid login credentials')) {
+      return '현재 비밀번호를 확인해 주세요.';
+    }
+    if (message.contains('email')) {
+      return '이메일 계정에서만 비밀번호를 변경할 수 있어요.';
+    }
+    return '비밀번호를 변경하지 못했어요. 잠시 후 다시 시도해 주세요.';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: CloudColors.background,
+      body: Stack(
+        children: [
+          const Positioned.fill(child: SkyBackdrop()),
+          SafeArea(
+            child: Center(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(22, 20, 22, 24),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxWidth: CloudLayout.maxContentWidth,
+                  ),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(22),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.88),
+                      borderRadius: BorderRadius.circular(28),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.92),
+                      ),
+                      boxShadow: CloudShadow.card,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            _FeedBackButton(
+                              onTap: () => Navigator.of(context).pop(),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Text(
+                                '비밀번호 변경',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleLarge
+                                    ?.copyWith(
+                                      color: CloudColors.textPrimary,
+                                      fontSize: 26,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: 0,
+                                    ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          '보안을 위해 현재 비밀번호를 한 번 더 확인해요.',
+                          style:
+                              Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                    color: CloudColors.textSecondary,
+                                    fontSize: 13,
+                                    height: 1.45,
+                                    letterSpacing: 0,
+                                  ),
+                        ),
+                        const SizedBox(height: 22),
+                        TextField(
+                          controller: _currentPasswordController,
+                          obscureText: true,
+                          textInputAction: TextInputAction.next,
+                          decoration: const InputDecoration(
+                            labelText: '현재 비밀번호',
+                            prefixIcon: Icon(Icons.lock_outline_rounded),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _newPasswordController,
+                          obscureText: true,
+                          textInputAction: TextInputAction.next,
+                          decoration: const InputDecoration(
+                            labelText: '새 비밀번호',
+                            prefixIcon: Icon(Icons.lock_reset_rounded),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _confirmPasswordController,
+                          obscureText: true,
+                          textInputAction: TextInputAction.done,
+                          onSubmitted: (_) {
+                            if (!_busy) {
+                              _save();
+                            }
+                          },
+                          decoration: const InputDecoration(
+                            labelText: '새 비밀번호 확인',
+                            prefixIcon: Icon(Icons.check_circle_outline),
+                          ),
+                        ),
+                        if (_message != null) ...[
+                          const SizedBox(height: 12),
+                          Text(
+                            _message!,
+                            style:
+                                Theme.of(context).textTheme.bodySmall?.copyWith(
+                                      color: CloudColors.textSecondary,
+                                      fontSize: 12,
+                                      height: 1.4,
+                                      letterSpacing: 0,
+                                    ),
+                          ),
+                        ],
+                        const SizedBox(height: 20),
+                        SizedBox(
+                          width: double.infinity,
+                          child: FilledButton.icon(
+                            onPressed: _busy ? null : _save,
+                            icon: _busy
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : const Icon(Icons.check_rounded),
+                            label: Text(_busy ? '변경 중' : '변경하기'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class CameraCaptureScreen extends StatefulWidget {
   const CameraCaptureScreen({
     super.key,
     required this.entryPoint,
   });
 
   final CameraEntryPoint entryPoint;
+
+  @override
+  State<CameraCaptureScreen> createState() => _CameraCaptureScreenState();
+}
+
+class _CameraCaptureScreenState extends State<CameraCaptureScreen> {
+  bool _isCapturing = false;
+
+  Future<void> _capture() async {
+    if (_isCapturing) {
+      return;
+    }
+    setState(() => _isCapturing = true);
+    final result = await _recordSkyCapture();
+    if (!mounted) {
+      return;
+    }
+    setState(() => _isCapturing = false);
+
+    switch (result.status) {
+      case _CaptureSaveStatus.saved:
+        final capture = result.capture;
+        if (capture == null) {
+          _showCaptureFailedNotice(context);
+          return;
+        }
+        _completeCameraCapture(
+          context,
+          widget.entryPoint,
+          capture,
+          result.newBadgeIds,
+        );
+      case _CaptureSaveStatus.authRequired:
+        _openAuthScreen(context);
+      case _CaptureSaveStatus.captureFailed:
+        _showCaptureFailedNotice(context);
+      case _CaptureSaveStatus.analysisFailed:
+        _showCaptureFailedNotice(context);
+      case _CaptureSaveStatus.invalidSkyPhoto:
+        _showInvalidSkyPhotoNotice(context);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -2047,7 +2590,7 @@ class CameraCaptureScreen extends StatelessWidget {
                     children: [
                       _CameraIconButton(
                         icon: Icons.close_rounded,
-                        onTap: () => _cancelCamera(context, entryPoint),
+                        onTap: () => _cancelCamera(context, widget.entryPoint),
                       ),
                       const Spacer(),
                       Visibility(
@@ -2081,22 +2624,8 @@ class CameraCaptureScreen extends StatelessWidget {
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       _CameraShutterButton(
-                        onTap: () async {
-                          final result = await _recordSkyCapture();
-                          if (!context.mounted) {
-                            return;
-                          }
-                          switch (result) {
-                            case _CaptureSaveResult.saved:
-                              _completeCameraCapture(context, entryPoint);
-                            case _CaptureSaveResult.authRequired:
-                              _openAuthScreen(context);
-                            case _CaptureSaveResult.captureFailed:
-                              _showCaptureFailedNotice(context);
-                            case _CaptureSaveResult.invalidSkyPhoto:
-                              _showInvalidSkyPhotoNotice(context);
-                          }
-                        },
+                        onTap: _isCapturing ? null : _capture,
+                        busy: _isCapturing,
                       ),
                     ],
                   ),
@@ -2203,6 +2732,17 @@ void _showNoShareableCaptureNotice(BuildContext context) {
     );
 }
 
+void _showPasswordChangedNotice(BuildContext context) {
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      const SnackBar(
+        content: Text('비밀번호를 변경했어요.'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+}
+
 class _CameraIconButton extends StatelessWidget {
   const _CameraIconButton({
     required this.icon,
@@ -2231,9 +2771,13 @@ class _CameraIconButton extends StatelessWidget {
 }
 
 class _CameraShutterButton extends StatelessWidget {
-  const _CameraShutterButton({required this.onTap});
+  const _CameraShutterButton({
+    required this.onTap,
+    required this.busy,
+  });
 
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
+  final bool busy;
 
   @override
   Widget build(BuildContext context) {
@@ -2258,14 +2802,23 @@ class _CameraShutterButton extends StatelessWidget {
                   width: 6,
                 ),
               ),
-              child: Container(
-                width: 58,
-                height: 58,
-                decoration: const BoxDecoration(
-                  color: CloudColors.accent,
-                  shape: BoxShape.circle,
-                ),
-              ),
+              child: busy
+                  ? const SizedBox(
+                      width: 30,
+                      height: 30,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 3,
+                        color: CloudColors.accent,
+                      ),
+                    )
+                  : Container(
+                      width: 58,
+                      height: 58,
+                      decoration: const BoxDecoration(
+                        color: CloudColors.accent,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
             ),
           ),
         ),
@@ -2284,6 +2837,20 @@ class CloudDexScreen extends StatefulWidget {
 class _CloudDexScreenState extends State<CloudDexScreen> {
   int _selectedIndex = 0;
 
+  void _openCaptureNoticeLocation(
+    _CaptureDexNotice notice,
+    List<_AtlasSectionData> sections,
+  ) {
+    final targetIndex = sections.indexWhere(
+      (section) =>
+          section.items.any((item) => item.cloudType == notice.cloudType),
+    );
+    if (targetIndex != -1 && targetIndex != _selectedIndex) {
+      setState(() => _selectedIndex = targetIndex);
+    }
+    _clearCaptureDexNotice(notice);
+  }
+
   @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder<_AuthSessionSnapshot>(
@@ -2296,115 +2863,171 @@ class _CloudDexScreenState extends State<CloudDexScreen> {
                 auth.isSignedIn ? appState : app_data.AppState.empty();
             final sections = _buildAtlasSections(visibleState);
             final section = sections[_selectedIndex];
+            final highlightedCloudTypes =
+                _unseenCloudTypesForState(visibleState);
 
-            return Scaffold(
-              backgroundColor: CloudColors.background,
-              body: Stack(
-                children: [
-                  CustomScrollView(
-                    slivers: [
-                      SliverToBoxAdapter(
-                        child: _CloudDexHeader(
-                          totalCount: _collectedCloudCount(visibleState),
-                          totalGoal: _atlasGoalCount(sections),
-                        ),
-                      ),
-                      SliverToBoxAdapter(
-                        child: Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(
-                                maxWidth: CloudLayout.maxContentWidth),
-                            child: SizedBox(
-                              width: double.infinity,
-                              child: Padding(
-                                padding: const EdgeInsets.fromLTRB(
-                                    CloudLayout.screenPadding,
-                                    CloudLayout.pageTopGap,
-                                    CloudLayout.screenPadding,
-                                    0),
-                                child: _CloudDexCategoryTabs(
-                                  sections: sections,
-                                  selectedIndex: _selectedIndex,
-                                  onSelected: (index) {
-                                    setState(() => _selectedIndex = index);
-                                  },
+            return ValueListenableBuilder<_CaptureDexNotice?>(
+              valueListenable: _captureDexNotice,
+              builder: (context, captureNotice, _) {
+                return ValueListenableBuilder<_AchievementNotice?>(
+                  valueListenable: _achievementNotice,
+                  builder: (context, achievementNotice, _) {
+                    final hasTopNotice =
+                        captureNotice != null || achievementNotice != null;
+
+                    return Scaffold(
+                      backgroundColor: CloudColors.background,
+                      body: Stack(
+                        children: [
+                          CustomScrollView(
+                            slivers: [
+                              SliverToBoxAdapter(
+                                child: _CloudDexHeader(
+                                  totalCount:
+                                      _collectedCloudCount(visibleState),
+                                  totalGoal: _atlasGoalCount(sections),
                                 ),
                               ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      SliverToBoxAdapter(
-                        child: Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(
-                                maxWidth: CloudLayout.maxContentWidth),
-                            child: SizedBox(
-                              width: double.infinity,
-                              child: Padding(
-                                padding: const EdgeInsets.fromLTRB(
-                                    CloudLayout.screenPadding,
-                                    14,
-                                    CloudLayout.screenPadding,
-                                    10),
-                                child: Text(
-                                  '${section.title.replaceAll(' 도감', '')} · ${section.count}종 발견',
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .bodyMedium
-                                      ?.copyWith(
-                                        color: HomeScreen._rose,
-                                        fontSize: 14,
-                                        letterSpacing: 0,
-                                      ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      SliverToBoxAdapter(
-                        child: Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(
-                                maxWidth: CloudLayout.maxContentWidth),
-                            child: SizedBox(
-                              width: double.infinity,
-                              child: Padding(
-                                padding: const EdgeInsets.fromLTRB(
-                                    CloudLayout.screenPadding,
-                                    0,
-                                    CloudLayout.screenPadding,
-                                    CloudLayout.bottomNavClearance),
-                                child: GridView.builder(
-                                  shrinkWrap: true,
-                                  physics: const NeverScrollableScrollPhysics(),
-                                  gridDelegate:
-                                      const SliverGridDelegateWithMaxCrossAxisExtent(
-                                    maxCrossAxisExtent: 136,
-                                    mainAxisExtent: 148,
-                                    mainAxisSpacing: 14,
-                                    crossAxisSpacing: 12,
+                              if (captureNotice != null)
+                                SliverToBoxAdapter(
+                                  child: _CloudDexTopNoticePadding(
+                                    top: CloudLayout.pageTopGap,
+                                    child: _CloudDexCaptureNoticeCard(
+                                      onViewMoment: () {
+                                        _openCaptureNoticeLocation(
+                                          captureNotice,
+                                          sections,
+                                        );
+                                      },
+                                      onDismiss: () {
+                                        _clearCaptureDexNotice(captureNotice);
+                                      },
+                                    ),
                                   ),
-                                  itemCount: section.items.length,
-                                  itemBuilder: (context, index) {
-                                    return _CloudDexCard(
-                                        data: section.items[index]);
-                                  },
+                                ),
+                              if (achievementNotice != null)
+                                SliverToBoxAdapter(
+                                  child: _CloudDexTopNoticePadding(
+                                    top: captureNotice == null
+                                        ? CloudLayout.pageTopGap
+                                        : 10,
+                                    child: _AchievementEarnedNoticeCard(
+                                      notice: achievementNotice,
+                                      onViewAchievements: () {
+                                        _clearAchievementNotice(
+                                          achievementNotice,
+                                        );
+                                        Navigator.of(context).push(
+                                          _softPageRoute(
+                                            AchievementListScreen(
+                                              highlightBadgeIds:
+                                                  achievementNotice.badgeIds,
+                                            ),
+                                          ),
+                                        );
+                                      },
+                                      onDismiss: () {
+                                        _clearAchievementNotice(
+                                          achievementNotice,
+                                        );
+                                      },
+                                    ),
+                                  ),
+                                ),
+                              SliverToBoxAdapter(
+                                child: _CloudDexTopNoticePadding(
+                                  top: hasTopNotice
+                                      ? 14
+                                      : CloudLayout.pageTopGap,
+                                  child: _CloudDexCategoryTabs(
+                                    sections: sections,
+                                    selectedIndex: _selectedIndex,
+                                    onSelected: (index) {
+                                      setState(() => _selectedIndex = index);
+                                    },
+                                  ),
                                 ),
                               ),
-                            ),
+                              SliverToBoxAdapter(
+                                child: Center(
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                        maxWidth: CloudLayout.maxContentWidth),
+                                    child: SizedBox(
+                                      width: double.infinity,
+                                      child: Padding(
+                                        padding: const EdgeInsets.fromLTRB(
+                                            CloudLayout.screenPadding,
+                                            14,
+                                            CloudLayout.screenPadding,
+                                            10),
+                                        child: Text(
+                                          '${section.title.replaceAll(' 도감', '')} · ${section.count}종 발견',
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .bodyMedium
+                                              ?.copyWith(
+                                                color: HomeScreen._rose,
+                                                fontSize: 14,
+                                                letterSpacing: 0,
+                                              ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              SliverToBoxAdapter(
+                                child: Center(
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                        maxWidth: CloudLayout.maxContentWidth),
+                                    child: SizedBox(
+                                      width: double.infinity,
+                                      child: Padding(
+                                        padding: const EdgeInsets.fromLTRB(
+                                            CloudLayout.screenPadding,
+                                            0,
+                                            CloudLayout.screenPadding,
+                                            CloudLayout.bottomNavClearance),
+                                        child: GridView.builder(
+                                          shrinkWrap: true,
+                                          physics:
+                                              const NeverScrollableScrollPhysics(),
+                                          gridDelegate:
+                                              const SliverGridDelegateWithMaxCrossAxisExtent(
+                                            maxCrossAxisExtent: 136,
+                                            mainAxisExtent: 148,
+                                            mainAxisSpacing: 14,
+                                            crossAxisSpacing: 12,
+                                          ),
+                                          itemCount: section.items.length,
+                                          itemBuilder: (context, index) {
+                                            final item = section.items[index];
+                                            return _CloudDexCard(
+                                              data: item,
+                                              highlighted: highlightedCloudTypes
+                                                  .contains(item.cloudType),
+                                            );
+                                          },
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                        ),
+                          const Align(
+                            alignment: Alignment.bottomCenter,
+                            child: _MainBottomNav(activeTab: _MainTab.dex),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
-                  const Align(
-                    alignment: Alignment.bottomCenter,
-                    child: _MainBottomNav(activeTab: _MainTab.dex),
-                  ),
-                ],
-              ),
+                    );
+                  },
+                );
+              },
             );
           },
         );
@@ -2541,6 +3164,263 @@ class _DexProgressRing extends StatelessWidget {
   }
 }
 
+class _CloudDexTopNoticePadding extends StatelessWidget {
+  const _CloudDexTopNoticePadding({
+    required this.top,
+    required this.child,
+  });
+
+  final double top;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: ConstrainedBox(
+        constraints:
+            const BoxConstraints(maxWidth: CloudLayout.maxContentWidth),
+        child: SizedBox(
+          width: double.infinity,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              CloudLayout.screenPadding,
+              top,
+              CloudLayout.screenPadding,
+              0,
+            ),
+            child: child,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CloudDexCaptureNoticeCard extends StatelessWidget {
+  const _CloudDexCaptureNoticeCard({
+    required this.onViewMoment,
+    required this.onDismiss,
+  });
+
+  final VoidCallback onViewMoment;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(18, 16, 12, 14),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.78),
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.92)),
+        boxShadow: [
+          BoxShadow(
+            color: CloudColors.accent.withValues(alpha: 0.10),
+            blurRadius: 24,
+            offset: const Offset(0, 12),
+          ),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: CloudColors.accent.withValues(alpha: 0.12),
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(
+                  Icons.auto_stories_rounded,
+                  color: CloudColors.accent,
+                  size: 20,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '오늘의 하늘이 도감에 담겼어요',
+                      style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                            color: CloudColors.textPrimary,
+                            fontSize: 15,
+                            height: 1.28,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 0,
+                          ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '도감에서 담은 순간을 다시 볼 수 있어요.',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: CloudColors.textSecondary,
+                            fontSize: 12,
+                            height: 1.4,
+                            letterSpacing: 0,
+                          ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                onPressed: onDismiss,
+                tooltip: '닫기',
+                icon: const Icon(Icons.close_rounded),
+                color: CloudColors.textSecondary,
+                iconSize: 20,
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Align(
+            alignment: Alignment.centerRight,
+            child: _CloudDexNoticeActionButton(
+              onPressed: onViewMoment,
+              label: '담긴 순간 보기',
+              color: CloudColors.accent,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CloudDexNoticeActionButton extends StatelessWidget {
+  const _CloudDexNoticeActionButton({
+    required this.label,
+    required this.onPressed,
+    required this.color,
+  });
+
+  final String label;
+  final VoidCallback onPressed;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return TextButton(
+      onPressed: onPressed,
+      style: TextButton.styleFrom(
+        foregroundColor: color,
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+        minimumSize: Size.zero,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        textStyle: Theme.of(context).textTheme.bodyMedium?.copyWith(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0,
+            ),
+      ),
+      child: Text(label),
+    );
+  }
+}
+
+class _AchievementEarnedNoticeCard extends StatelessWidget {
+  const _AchievementEarnedNoticeCard({
+    required this.notice,
+    required this.onViewAchievements,
+    required this.onDismiss,
+  });
+
+  final _AchievementNotice notice;
+  final VoidCallback onViewAchievements;
+  final VoidCallback onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final count = notice.badgeIds.length;
+    final title = count <= 1 ? '새 업적을 획득했어요' : '새 업적 $count개를 획득했어요';
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(18, 15, 12, 13),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.78),
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.92)),
+        boxShadow: [
+          BoxShadow(
+            color: HomeScreen._amber.withValues(alpha: 0.12),
+            blurRadius: 24,
+            offset: const Offset(0, 12),
+          ),
+        ],
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Container(
+            width: 36,
+            height: 36,
+            decoration: BoxDecoration(
+              color: HomeScreen._amber.withValues(alpha: 0.14),
+              shape: BoxShape.circle,
+            ),
+            child: const Icon(
+              Icons.emoji_events_rounded,
+              color: HomeScreen._amber,
+              size: 20,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                        color: CloudColors.textPrimary,
+                        fontSize: 14.5,
+                        height: 1.28,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0,
+                      ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '업적 화면에서 새 배지를 확인할 수 있어요.',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: CloudColors.textSecondary,
+                        fontSize: 12,
+                        height: 1.35,
+                        letterSpacing: 0,
+                      ),
+                ),
+              ],
+            ),
+          ),
+          _CloudDexNoticeActionButton(
+            onPressed: onViewAchievements,
+            label: '업적 보기',
+            color: HomeScreen._amber,
+          ),
+          IconButton(
+            onPressed: onDismiss,
+            tooltip: '닫기',
+            icon: const Icon(Icons.close_rounded),
+            color: CloudColors.textSecondary,
+            iconSize: 20,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _CloudDexCategoryTabs extends StatelessWidget {
   const _CloudDexCategoryTabs({
     required this.sections,
@@ -2624,49 +3504,71 @@ class _CloudDexTab extends StatelessWidget {
 }
 
 class _CloudDexCard extends StatelessWidget {
-  const _CloudDexCard({required this.data});
+  const _CloudDexCard({
+    required this.data,
+    this.highlighted = false,
+  });
 
   final _AtlasItemData data;
+  final bool highlighted;
 
   @override
   Widget build(BuildContext context) {
     final radius = BorderRadius.circular(16);
-    final border = data.collected
-        ? Border.all(color: Colors.white.withValues(alpha: 0.9))
-        : Border.all(
-            color: CloudColors.lockBorder,
-            style: BorderStyle.solid,
-          );
+    final isHighlighted = data.collected && highlighted;
+    final border = isHighlighted
+        ? Border.all(
+            color: CloudColors.accent.withValues(alpha: 0.86),
+            width: 1.4,
+          )
+        : data.collected
+            ? Border.all(color: Colors.white.withValues(alpha: 0.9))
+            : Border.all(
+                color: CloudColors.lockBorder,
+                style: BorderStyle.solid,
+              );
+    final cardShadowColor = isHighlighted ? CloudColors.accent : data.color;
+    final cardImageTintColor = isHighlighted ? CloudColors.accent : data.color;
+    final cardSurfaceColor = isHighlighted
+        ? Color.alphaBlend(
+            CloudColors.accent.withValues(alpha: 0.045),
+            CloudColors.surfaceWarm,
+          )
+        : CloudColors.surfaceWarm;
+    final shadows = data.collected
+        ? [
+            BoxShadow(
+              color: cardShadowColor.withValues(
+                alpha: isHighlighted ? 0.22 : 0.14,
+              ),
+              blurRadius: isHighlighted ? 30 : 24,
+              spreadRadius: -5,
+              offset: const Offset(0, 13),
+            ),
+            const BoxShadow(
+              color: Color(0x185A465A),
+              blurRadius: 18,
+              spreadRadius: -6,
+              offset: Offset(0, 9),
+            ),
+          ]
+        : null;
 
     final card = Container(
       decoration: BoxDecoration(
         borderRadius: radius,
-        boxShadow: data.collected
-            ? [
-                BoxShadow(
-                  color: data.color.withValues(alpha: 0.14),
-                  blurRadius: 24,
-                  spreadRadius: -5,
-                  offset: const Offset(0, 13),
-                ),
-                const BoxShadow(
-                  color: Color(0x185A465A),
-                  blurRadius: 18,
-                  spreadRadius: -6,
-                  offset: Offset(0, 9),
-                ),
-              ]
-            : null,
+        boxShadow: shadows,
+      ),
+      foregroundDecoration: BoxDecoration(
+        borderRadius: radius,
+        border: border,
       ),
       child: ClipRRect(
         borderRadius: radius,
         child: DecoratedBox(
           decoration: BoxDecoration(
-            color: data.collected
-                ? CloudColors.surfaceWarm
-                : CloudColors.lockSurface,
+            color: data.collected ? cardSurfaceColor : CloudColors.lockSurface,
             borderRadius: radius,
-            border: border,
           ),
           child: data.collected
               ? Column(
@@ -2698,8 +3600,12 @@ class _CloudDexCard extends StatelessWidget {
                                 begin: Alignment.topLeft,
                                 end: Alignment.bottomRight,
                                 colors: [
-                                  Colors.white.withValues(alpha: 0.22),
-                                  data.color.withValues(alpha: 0.04),
+                                  Colors.white.withValues(
+                                    alpha: isHighlighted ? 0.30 : 0.22,
+                                  ),
+                                  cardImageTintColor.withValues(
+                                    alpha: isHighlighted ? 0.12 : 0.04,
+                                  ),
                                   Colors.white.withValues(alpha: 0.02),
                                 ],
                                 stops: const [0, 0.46, 1],
@@ -2714,17 +3620,30 @@ class _CloudDexCard extends StatelessWidget {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            data.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style:
-                                Theme.of(context).textTheme.bodyLarge?.copyWith(
-                                      color: CloudColors.textPrimary,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w700,
-                                      letterSpacing: 0,
-                                    ),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  data.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodyLarge
+                                      ?.copyWith(
+                                        color: CloudColors.textPrimary,
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: 0,
+                                      ),
+                                ),
+                              ),
+                              if (isHighlighted)
+                                const Padding(
+                                  padding: EdgeInsets.only(left: 6),
+                                  child: _CloudDexFreshDot(),
+                                ),
+                            ],
                           ),
                           const SizedBox(height: 3),
                           Text(
@@ -2779,12 +3698,31 @@ class _CloudDexCard extends StatelessWidget {
       child: InkWell(
         borderRadius: radius,
         onTap: () {
+          if (isHighlighted) {
+            unawaited(_clearUnseenCloudTypes([data.cloudType]));
+          }
           Navigator.of(context).push(
             _softPageRoute(_CloudDexDetailScreen(data: data)),
           );
         },
         child: card,
       ),
+    );
+  }
+}
+
+class _CloudDexFreshDot extends StatelessWidget {
+  const _CloudDexFreshDot();
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: const Color(0xFFE86161),
+        shape: BoxShape.circle,
+        border: Border.all(color: Colors.white, width: 1.2),
+      ),
+      child: const SizedBox(width: 8, height: 8),
     );
   }
 }
@@ -4483,6 +5421,12 @@ class _AccountActionCard extends StatelessWidget {
     );
   }
 
+  void _changePassword(BuildContext context) {
+    Navigator.of(context).push(
+      _softPageRoute(const PasswordChangeScreen()),
+    );
+  }
+
   Future<void> _signOut(BuildContext context) async {
     await _persistCurrentUserAppState(_appState.value);
     await _supabaseAppService.signOut();
@@ -4499,6 +5443,24 @@ class _AccountActionCard extends StatelessWidget {
     final name = displayName == null || displayName!.trim().isEmpty
         ? '하늘'
         : displayName!;
+    final actionTextStyle = Theme.of(context).textTheme.bodySmall?.copyWith(
+          color: CloudColors.textSecondary,
+          fontSize: 11,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0,
+        );
+    final actionButtonStyle = TextButton.styleFrom(
+      foregroundColor: CloudColors.textSecondary,
+      padding: EdgeInsets.zero,
+      minimumSize: const Size(0, 24),
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      visualDensity: VisualDensity.compact,
+      textStyle: actionTextStyle,
+    );
+    final actionSeparatorStyle = actionTextStyle?.copyWith(
+      color: CloudColors.textSecondary.withValues(alpha: 0.58),
+      fontWeight: FontWeight.w500,
+    );
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(16),
@@ -4509,6 +5471,7 @@ class _AccountActionCard extends StatelessWidget {
         boxShadow: CloudShadow.card,
       ),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Icon(Icons.person_rounded, color: CloudColors.accent),
           const SizedBox(width: 10),
@@ -4540,16 +5503,33 @@ class _AccountActionCard extends StatelessWidget {
                         ),
                   ),
                 ],
+                const SizedBox(height: 7),
+                Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 6,
+                  runSpacing: 2,
+                  children: [
+                    TextButton(
+                      style: actionButtonStyle,
+                      onPressed: () => _editDisplayName(context),
+                      child: const Text('이름 수정'),
+                    ),
+                    Text('·', style: actionSeparatorStyle),
+                    TextButton(
+                      style: actionButtonStyle,
+                      onPressed: () => _changePassword(context),
+                      child: const Text('비밀번호 변경'),
+                    ),
+                    Text('·', style: actionSeparatorStyle),
+                    TextButton(
+                      style: actionButtonStyle,
+                      onPressed: () => _signOut(context),
+                      child: const Text('로그아웃'),
+                    ),
+                  ],
+                ),
               ],
             ),
-          ),
-          TextButton(
-            onPressed: () => _editDisplayName(context),
-            child: const Text('이름 수정'),
-          ),
-          TextButton(
-            onPressed: () => _signOut(context),
-            child: const Text('로그아웃'),
           ),
         ],
       ),
@@ -4767,6 +5747,7 @@ class _MyAchievementPreview extends StatelessWidget {
         final earnedCount = appState.badgeProgress.values
             .where((progress) => progress.earned)
             .length;
+        final hasUnseenBadges = appState.unseenBadgeIds.isNotEmpty;
 
         return Container(
           width: double.infinity,
@@ -4782,14 +5763,29 @@ class _MyAchievementPreview extends StatelessWidget {
               Row(
                 children: [
                   Expanded(
-                    child: Text(
-                      '업적 · $earnedCount개 획득',
-                      style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                            color: CloudColors.textPrimary,
-                            fontSize: 16,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 0,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            '업적 · $earnedCount개 획득',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style:
+                                Theme.of(context).textTheme.bodyLarge?.copyWith(
+                                      color: CloudColors.textPrimary,
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: 0,
+                                    ),
                           ),
+                        ),
+                        if (hasUnseenBadges)
+                          const Padding(
+                            padding: EdgeInsets.only(left: 7),
+                            child: _MainNavFreshDot(),
+                          ),
+                      ],
                     ),
                   ),
                   TextButton(
@@ -6407,6 +7403,18 @@ Set<CloudType> _capturedCloudTypes(app_data.AppState state) {
   return types;
 }
 
+Set<CloudType> _unseenCloudTypesForState(app_data.AppState state) {
+  final types = <CloudType>{};
+  for (final name in state.unseenCloudTypeNames) {
+    try {
+      types.add(CloudType.values.byName(name));
+    } on ArgumentError {
+      continue;
+    }
+  }
+  return types;
+}
+
 _AtlasSectionData _sectionWithCapturedItems(
   _AtlasSectionData section,
   Set<CloudType> capturedTypes,
@@ -6880,7 +7888,9 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
     });
 
     try {
-      final posts = await repository.fetchPublicFeed();
+      final posts = await repository.fetchPublicFeed(
+        feedDate: _todayFeedDate(),
+      );
       var likeStates = const <String, app_data.FeedPostLikeState>{};
       var commentCounts = const <String, int>{};
       final postIds = [for (final post in posts) post.id];
@@ -7060,7 +8070,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
           includeLocalItems: signedIn && !_remoteFeedAvailable,
         );
         final latestCapture =
-            signedIn ? _latestVisiblePhotoCapture(appState) : null;
+            signedIn ? _latestTodayShareablePhotoCapture(appState) : null;
         final currentUserFeedItem = _currentUserFeedItem(items);
         final showFeedComposeEntry = !_loadingRemoteFeed &&
             signedIn &&
@@ -8448,7 +9458,9 @@ class _SkyMapScreenState extends State<SkyMapScreen> {
     }
 
     try {
-      final posts = await repository.fetchPublicFeed();
+      final posts = await repository.fetchPublicFeed(
+        feedDate: _todayFeedDate(),
+      );
       if (!mounted) {
         return;
       }

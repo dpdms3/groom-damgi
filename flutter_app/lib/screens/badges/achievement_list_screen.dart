@@ -1,7 +1,37 @@
 part of '../../main.dart';
 
-class AchievementListScreen extends StatelessWidget {
-  const AchievementListScreen({super.key});
+class AchievementListScreen extends StatefulWidget {
+  const AchievementListScreen({
+    super.key,
+    this.highlightBadgeIds = const <String>[],
+  });
+
+  final List<String> highlightBadgeIds;
+
+  @override
+  State<AchievementListScreen> createState() => _AchievementListScreenState();
+}
+
+class _AchievementListScreenState extends State<AchievementListScreen> {
+  Set<String>? _entryUnseenBadgeIds;
+  bool _clearScheduled = false;
+
+  void _captureEntryUnseenBadges(Set<String> unseenBadgeIds) {
+    _entryUnseenBadgeIds ??= unseenBadgeIds;
+  }
+
+  void _scheduleClearUnseenBadges(Set<String> unseenBadgeIds) {
+    if (_clearScheduled || unseenBadgeIds.isEmpty) {
+      return;
+    }
+    _clearScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) {
+        return;
+      }
+      unawaited(_clearUnseenAchievements(unseenBadgeIds));
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -16,6 +46,17 @@ class AchievementListScreen extends StatelessWidget {
               final visibleState =
                   auth.isSignedIn ? appState : app_data.AppState.empty();
               final achievements = _buildAchievementData(visibleState);
+              final unseenBadgeIds = auth.isSignedIn
+                  ? appState.unseenBadgeIds.toSet()
+                  : <String>{};
+              if (auth.isSignedIn) {
+                _captureEntryUnseenBadges(unseenBadgeIds);
+                _scheduleClearUnseenBadges(unseenBadgeIds);
+              }
+              final highlightedIds = {
+                ...widget.highlightBadgeIds,
+                ...?_entryUnseenBadgeIds,
+              };
 
               return CustomScrollView(
                 slivers: [
@@ -87,8 +128,15 @@ class AchievementListScreen extends StatelessWidget {
                         crossAxisSpacing: 12,
                       ),
                       delegate: SliverChildBuilderDelegate(
-                        (context, index) =>
-                            _AchievementGridTile(data: achievements[index]),
+                        (context, index) {
+                          final achievement = achievements[index];
+                          return _AchievementGridTile(
+                            data: achievement,
+                            highlighted: highlightedIds.contains(
+                              achievement.id,
+                            ),
+                          );
+                        },
                         childCount: achievements.length,
                       ),
                     ),
@@ -104,69 +152,141 @@ class AchievementListScreen extends StatelessWidget {
 }
 
 class _AchievementGridTile extends StatelessWidget {
-  const _AchievementGridTile({required this.data});
+  const _AchievementGridTile({
+    required this.data,
+    required this.highlighted,
+  });
 
   final _AchievementData data;
+  final bool highlighted;
 
   @override
   Widget build(BuildContext context) {
     final assetPath = _badgeAssetFor(data.icon, data.earned, data.assetName);
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: data.earned ? CloudColors.surfaceWarm : CloudColors.lockSurface,
-        borderRadius: BorderRadius.circular(CloudRadius.card),
-        border:
-            Border.all(color: CloudColors.lockBorder.withValues(alpha: 0.5)),
-        boxShadow: data.earned ? CloudShadow.card : null,
-      ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          if (assetPath != null)
-            _BadgeAssetIcon(
-              assetPath: assetPath,
-              earned: data.earned,
-              size: 48,
-            )
-          else
-            _FallbackAchievementIcon(data: data, size: 48),
-          const SizedBox(height: 12),
-          Text(
-            data.title,
-            textAlign: TextAlign.center,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: data.earned
-                      ? CloudColors.textPrimary
-                      : CloudColors.textMuted.withValues(alpha: 0.72),
-                  fontSize: 13,
-                  fontWeight: data.earned ? FontWeight.w700 : FontWeight.w500,
-                  letterSpacing: 0,
-                ),
+    final accentColor = data.color;
+    final borderColor = highlighted
+        ? accentColor.withValues(alpha: 0.72)
+        : CloudColors.lockBorder.withValues(alpha: 0.5);
+    final shadows = highlighted
+        ? [
+            BoxShadow(
+              color: accentColor.withValues(alpha: 0.22),
+              blurRadius: 28,
+              spreadRadius: -4,
+              offset: const Offset(0, 14),
+            ),
+            const BoxShadow(
+              color: Color(0x145A465A),
+              blurRadius: 18,
+              spreadRadius: -6,
+              offset: Offset(0, 8),
+            ),
+          ]
+        : data.earned
+            ? CloudShadow.card
+            : null;
+
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Container(
+          width: double.infinity,
+          height: double.infinity,
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color:
+                data.earned ? CloudColors.surfaceWarm : CloudColors.lockSurface,
+            borderRadius: BorderRadius.circular(CloudRadius.card),
+            border:
+                Border.all(color: borderColor, width: highlighted ? 1.4 : 1),
+            boxShadow: shadows,
           ),
-          const SizedBox(height: 4),
-          Text(
-            data.earned ? '획득' : '미획득',
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: data.earned
-                      ? CloudColors.textSecondary
-                      : CloudColors.textMuted.withValues(alpha: 0.58),
-                  fontSize: 10,
-                  letterSpacing: 0,
-                ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              if (assetPath != null)
+                _BadgeAssetIcon(
+                  assetPath: assetPath,
+                  earned: data.earned,
+                  size: 48,
+                )
+              else
+                _FallbackAchievementIcon(data: data, size: 48),
+              const SizedBox(height: 12),
+              Text(
+                data.title,
+                textAlign: TextAlign.center,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: data.earned
+                          ? CloudColors.textPrimary
+                          : CloudColors.textMuted.withValues(alpha: 0.72),
+                      fontSize: 13,
+                      fontWeight:
+                          data.earned ? FontWeight.w700 : FontWeight.w500,
+                      letterSpacing: 0,
+                    ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                data.earned ? '획득' : '미획득',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: data.earned
+                          ? CloudColors.textSecondary
+                          : CloudColors.textMuted.withValues(alpha: 0.58),
+                      fontSize: 10,
+                      letterSpacing: 0,
+                    ),
+              ),
+            ],
           ),
-        ],
-      ),
+        ),
+        if (highlighted)
+          Positioned(
+            top: -6,
+            right: 8,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: accentColor,
+                borderRadius: BorderRadius.circular(999),
+                boxShadow: [
+                  BoxShadow(
+                    color: accentColor.withValues(alpha: 0.24),
+                    blurRadius: 12,
+                    offset: const Offset(0, 6),
+                  ),
+                ],
+              ),
+              child: Text(
+                '새로 획득',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Colors.white,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 0,
+                      height: 1,
+                    ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }
 
 class _AchievementData {
-  const _AchievementData(this.title, this.icon, this.earned, this.color,
-      [this.assetName]);
+  const _AchievementData(
+    this.id,
+    this.title,
+    this.icon,
+    this.earned,
+    this.color, [
+    this.assetName,
+  ]);
 
+  final String id;
   final String title;
   final IconData icon;
   final bool earned;
@@ -178,6 +298,7 @@ List<_AchievementData> _buildAchievementData(app_data.AppState state) {
   return [
     for (final badge in app_data.badgeCatalog)
       _AchievementData(
+        badge.id,
         badge.title,
         _achievementIconFor(badge.iconKey),
         state.badgeProgress[badge.id]?.earned ?? false,

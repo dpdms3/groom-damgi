@@ -4,6 +4,7 @@ class RemoteFeedPost {
     required this.userId,
     required this.caption,
     required this.imagePath,
+    required this.feedDate,
     required this.createdAt,
     required this.updatedAt,
     this.sourceCaptureId,
@@ -25,6 +26,7 @@ class RemoteFeedPost {
       userId: json['user_id'] as String? ?? '',
       caption: json['caption'] as String? ?? '',
       imagePath: json['image_path'] as String? ?? '',
+      feedDate: _readDateOnly(json['feed_date']),
       sourceCaptureId: json['source_capture_id'] as String? ??
           _sourceCaptureIdFromImagePath(json['image_path'] as String?),
       cloudType: json['cloud_type'] as String?,
@@ -46,6 +48,7 @@ class RemoteFeedPost {
   final String userId;
   final String caption;
   final String imagePath;
+  final DateTime feedDate;
   final String? sourceCaptureId;
   final String? cloudType;
   final String? cloudName;
@@ -65,6 +68,7 @@ class RemoteFeedPost {
       'user_id': userId,
       'caption': caption,
       'image_path': imagePath,
+      'feed_date': _formatDateOnly(feedDate),
       'author_name': authorName,
       'cloud_type': cloudType,
       'cloud_name': cloudName,
@@ -103,6 +107,20 @@ String? _sourceCaptureIdFromImagePath(String? imagePath) {
 DateTime _readDate(Object? value) {
   return DateTime.tryParse(value as String? ?? '') ??
       DateTime.fromMillisecondsSinceEpoch(0);
+}
+
+DateTime _readDateOnly(Object? value) {
+  final date = DateTime.tryParse(value as String? ?? '');
+  if (date == null) {
+    return DateTime.fromMillisecondsSinceEpoch(0);
+  }
+  return DateTime(date.year, date.month, date.day);
+}
+
+String _formatDateOnly(DateTime date) {
+  final month = date.month.toString().padLeft(2, '0');
+  final day = date.day.toString().padLeft(2, '0');
+  return '${date.year}-$month-$day';
 }
 
 int? _readInt(Object? value) {

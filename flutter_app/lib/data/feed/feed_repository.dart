@@ -14,14 +14,18 @@ class FeedPostLikeState {
 }
 
 abstract class FeedRepository {
-  Future<List<RemoteFeedPost>> fetchPublicFeed();
+  Future<List<RemoteFeedPost>> fetchPublicFeed({
+    required DateTime feedDate,
+  });
 
   Future<RemoteFeedPost?> fetchMyFeedPost({
     required String userId,
+    required DateTime feedDate,
   });
 
   Future<RemoteFeedPost> upsertMyFeedPost({
     required String userId,
+    required DateTime feedDate,
     required String imagePath,
     required String caption,
     required String authorName,
@@ -35,6 +39,7 @@ abstract class FeedRepository {
 
   Future<RemoteFeedPost?> updateMyFeedPostText({
     required String userId,
+    required DateTime feedDate,
     required String caption,
     required String authorName,
   });

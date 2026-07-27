@@ -24,11 +24,17 @@ class _MainBottomNav extends StatelessWidget {
         child: Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            _MainNavItem(
-              label: '도감',
-              iconName: 'dex',
-              active: activeTab == _MainTab.dex,
-              onTap: () => _openMainTab(context, _MainTab.dex),
+            ValueListenableBuilder<_CaptureDexNotice?>(
+              valueListenable: _captureDexNotice,
+              builder: (context, notice, _) {
+                return _MainNavItem(
+                  label: '도감',
+                  iconName: 'dex',
+                  active: activeTab == _MainTab.dex,
+                  showBadge: notice != null,
+                  onTap: () => _openMainTab(context, _MainTab.dex),
+                );
+              },
             ),
             _MainNavItem(
               label: '피드',
@@ -65,11 +71,17 @@ class _MainBottomNav extends StatelessWidget {
               active: activeTab == _MainTab.timelapse,
               onTap: () => _openMainTab(context, _MainTab.timelapse),
             ),
-            _MainNavItem(
-              label: '나',
-              iconName: 'me',
-              active: activeTab == _MainTab.me,
-              onTap: () => _openMainTab(context, _MainTab.me),
+            ValueListenableBuilder<app_data.AppState>(
+              valueListenable: _appState,
+              builder: (context, appState, _) {
+                return _MainNavItem(
+                  label: '나',
+                  iconName: 'me',
+                  active: activeTab == _MainTab.me,
+                  showBadge: _isSignedIn && appState.unseenBadgeIds.isNotEmpty,
+                  onTap: () => _openMainTab(context, _MainTab.me),
+                );
+              },
             ),
           ],
         ),
@@ -83,12 +95,14 @@ class _MainNavItem extends StatelessWidget {
     required this.label,
     required this.iconName,
     this.active = false,
+    this.showBadge = false,
     this.onTap,
   });
 
   final String label;
   final String iconName;
   final bool active;
+  final bool showBadge;
   final VoidCallback? onTap;
 
   @override
@@ -106,12 +120,23 @@ class _MainNavItem extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Image.asset(
-                  'assets/tabbar/$iconName${active ? '_active' : ''}.png',
-                  width: 24,
-                  height: 24,
-                  fit: BoxFit.contain,
-                  filterQuality: FilterQuality.high,
+                Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    Image.asset(
+                      'assets/tabbar/$iconName${active ? '_active' : ''}.png',
+                      width: 24,
+                      height: 24,
+                      fit: BoxFit.contain,
+                      filterQuality: FilterQuality.high,
+                    ),
+                    if (showBadge)
+                      const Positioned(
+                        top: -3,
+                        right: -5,
+                        child: _MainNavFreshDot(),
+                      ),
+                  ],
                 ),
                 const SizedBox(height: 4),
                 Text(
@@ -133,6 +158,22 @@ class _MainNavItem extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _MainNavFreshDot extends StatelessWidget {
+  const _MainNavFreshDot();
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: const Color(0xFFE86161),
+        shape: BoxShape.circle,
+        border: Border.all(color: Colors.white, width: 1.5),
+      ),
+      child: const SizedBox(width: 9, height: 9),
     );
   }
 }
