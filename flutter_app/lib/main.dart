@@ -22,6 +22,7 @@ Future<void> main() async {
     authResult,
     service: _supabaseAppService,
   );
+  _startAuthStateListener();
   _appState.value = await _loadAppStateForAuthSession();
   runApp(const GroomDamgiApp());
 }
@@ -30,6 +31,10 @@ const _appStorage = LocalAppStorage();
 const _supabaseAppService = SupabaseAppService();
 const bool _demoModeEnabled = false;
 const double _feedImageAspectRatio = 4 / 5;
+const String _defaultFeedCaption = '마음에 남은 하늘을 피드에 남겼어요.';
+const String _passwordResetRedirectUrl = 'kr.groomdamgi.app://reset-password/';
+
+final GlobalKey<NavigatorState> _rootNavigatorKey = GlobalKey<NavigatorState>();
 
 CloudAnalysisService get _cloudAnalysisService {
   final client = _supabaseAppService.client;
@@ -70,6 +75,22 @@ app_data.SupabaseUserStateRepository? _remoteUserStateRepository() {
   return app_data.SupabaseUserStateRepository(client: client);
 }
 
+app_data.SupabaseFriendRepository? _remoteFriendRepository() {
+  final client = _supabaseAppService.client;
+  if (client == null) {
+    return null;
+  }
+  return app_data.SupabaseFriendRepository(client: client);
+}
+
+app_data.SupabaseChatRepository? _remoteChatRepository() {
+  final client = _supabaseAppService.client;
+  if (client == null) {
+    return null;
+  }
+  return app_data.SupabaseChatRepository(client: client);
+}
+
 final ValueNotifier<app_data.AppState> _appState =
     ValueNotifier<app_data.AppState>(
   app_data.AppState.empty(),
@@ -81,6 +102,10 @@ final ValueNotifier<_AuthSessionSnapshot> _authSession =
   ),
 );
 final ValueNotifier<int> _feedRefreshSignal = ValueNotifier<int>(0);
+StreamSubscription<SupabaseAuthSessionChange>? _authStateSubscription;
+bool _passwordResetFlowActive = false;
+bool _passwordResetScreenQueued = false;
+bool _passwordResetEmailRequested = false;
 
 class _AuthSessionSnapshot {
   const _AuthSessionSnapshot({
@@ -128,6 +153,49 @@ void _syncAuthSession([SupabaseConnectionResult? result]) {
     service: _supabaseAppService,
   );
   _feedRefreshSignal.value += 1;
+}
+
+void _startAuthStateListener() {
+  final changes = _supabaseAppService.authStateChanges;
+  if (changes == null) {
+    return;
+  }
+  unawaited(_authStateSubscription?.cancel());
+  _authStateSubscription = changes.listen((change) {
+    _syncAuthSession();
+    final shouldOpenPasswordReset =
+        change.event == SupabaseAuthSessionEvent.passwordRecovery ||
+            (change.event == SupabaseAuthSessionEvent.signedIn &&
+                _passwordResetEmailRequested);
+    if (shouldOpenPasswordReset) {
+      _queuePasswordResetScreen();
+    }
+  });
+}
+
+void _queuePasswordResetScreen() {
+  _passwordResetFlowActive = true;
+  _passwordResetEmailRequested = false;
+  if (_passwordResetScreenQueued) {
+    return;
+  }
+  _passwordResetScreenQueued = true;
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    _passwordResetScreenQueued = false;
+    _openPasswordResetScreenFromRoot();
+  });
+}
+
+void _openPasswordResetScreenFromRoot() {
+  final navigator = _rootNavigatorKey.currentState;
+  if (navigator == null) {
+    _queuePasswordResetScreen();
+    return;
+  }
+  navigator.pushAndRemoveUntil(
+    _softPageRoute(const PasswordResetScreen()),
+    (_) => false,
+  );
 }
 
 Future<app_data.AppState> _loadAppStateForAuthSession() async {
@@ -478,6 +546,11 @@ Future<void> _clearUnseenAchievements([Iterable<String>? badgeIds]) async {
   await _persistCurrentUserAppState(nextState);
 }
 
+Future<void> _markAchievementsViewed([Iterable<String>? badgeIds]) async {
+  _clearAchievementNotice();
+  await _clearUnseenAchievements(badgeIds);
+}
+
 Future<void> _clearUnseenCloudTypes([Iterable<CloudType>? cloudTypes]) async {
   final current = _appState.value;
   final nextState = app_data.clearUnseenCloudTypes(
@@ -489,6 +562,55 @@ Future<void> _clearUnseenCloudTypes([Iterable<CloudType>? cloudTypes]) async {
     return;
   }
   _appState.value = nextState;
+  await _persistCurrentUserAppState(nextState);
+}
+
+Future<void> _applyFeedAchievementProgress({
+  required Iterable<app_data.FeedAchievementPost> posts,
+  bool firstLike = false,
+}) async {
+  final userId = _currentUserId;
+  if (userId == null) {
+    return;
+  }
+
+  final earnedAt = DateTime.now();
+  var nextState = _appState.value;
+  if (firstLike) {
+    nextState = app_data.awardFirstFeedLikeBadge(
+      currentState: nextState,
+      earnedAt: earnedAt,
+    );
+  }
+  nextState = app_data.evaluateFeedStandingBadges(
+    currentState: nextState,
+    posts: posts,
+    currentUserId: userId,
+    feedDate: _todayFeedDate(),
+    earnedAt: earnedAt,
+  );
+
+  await _commitBadgeState(nextState);
+}
+
+Future<void> _applyFriendAchievementProgress(int friendCount) async {
+  final nextState = app_data.evaluateFriendBadges(
+    currentState: _appState.value,
+    friendCount: friendCount,
+    earnedAt: DateTime.now(),
+  );
+  await _commitBadgeState(nextState);
+}
+
+Future<void> _commitBadgeState(app_data.AppState nextState) async {
+  final current = _appState.value;
+  final newBadgeIds = _newlyEarnedBadgeIds(current, nextState);
+  if (newBadgeIds.isEmpty) {
+    return;
+  }
+
+  _appState.value = nextState;
+  _queueAchievementNotice(newBadgeIds);
   await _persistCurrentUserAppState(nextState);
 }
 
@@ -633,6 +755,18 @@ app_data.SkyCapture? _captureForFeedItem(
   return null;
 }
 
+app_data.SkyCapture? _captureById(
+  app_data.AppState state,
+  String captureId,
+) {
+  for (final capture in _visibleDomainCaptures(state)) {
+    if (capture.id == captureId) {
+      return capture;
+    }
+  }
+  return null;
+}
+
 Future<bool> _shareCaptureToFeed(
   BuildContext context,
   app_data.SkyCapture capture,
@@ -654,7 +788,7 @@ Future<bool> _shareCaptureToFeed(
 
   final trimmedCaption = caption.trim();
   final nextCaption =
-      trimmedCaption.isEmpty ? '마음에 남은 하늘을 피드에 남겼어요.' : trimmedCaption;
+      trimmedCaption.isEmpty ? _defaultFeedCaption : trimmedCaption;
   final authorName = _currentDisplayName();
   final currentState = _appState.value;
   final repository = _remoteFeedRepository();
@@ -685,7 +819,9 @@ Future<bool> _shareCaptureToFeed(
       cropX: cropX,
       cropY: cropY,
     );
+    final newBadgeIds = _newlyEarnedBadgeIds(currentState, nextState);
     _appState.value = nextState;
+    _queueAchievementNotice(newBadgeIds);
     await _persistCurrentUserAppState(nextState);
 
     if (!context.mounted) {
@@ -723,7 +859,7 @@ Future<bool> _updateFeedPostTextOnly(
 
   final trimmedCaption = caption.trim();
   final nextCaption =
-      trimmedCaption.isEmpty ? '마음에 남은 하늘을 피드에 남겼어요.' : trimmedCaption;
+      trimmedCaption.isEmpty ? _defaultFeedCaption : trimmedCaption;
   final authorName = _currentDisplayName();
   final currentState = _appState.value;
   final feedDate = _todayFeedDate();
@@ -1040,21 +1176,6 @@ int _capturedRegionCount(app_data.AppState state) {
       .length;
 }
 
-int _currentCaptureStreak(app_data.AppState state) {
-  final capturedDays = _visibleDomainCaptures(state)
-      .map((capture) => _dateOnlyFrom(capture.capturedAt))
-      .toSet();
-  var cursor = _todayDate();
-  var streak = 0;
-
-  while (capturedDays.contains(cursor)) {
-    streak += 1;
-    cursor = cursor.subtract(const Duration(days: 1));
-  }
-
-  return streak;
-}
-
 String _formatCaptureDate(DateTime date) {
   final month = date.month.toString().padLeft(2, '0');
   final day = date.day.toString().padLeft(2, '0');
@@ -1100,6 +1221,7 @@ class GroomDamgiApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _rootNavigatorKey,
       debugShowCheckedModeBanner: false,
       title: '구름담기',
       theme: buildCloudTheme(),
@@ -1138,7 +1260,7 @@ class _SplashScreenState extends State<SplashScreen> {
   }
 
   void _openOpeningScreen() {
-    if (_isOpening || !mounted) {
+    if (_isOpening || !mounted || _passwordResetFlowActive) {
       return;
     }
     _autoOpenTimer?.cancel();
@@ -1245,8 +1367,8 @@ class OpeningSkyScreen extends StatelessWidget {
                     ),
                   ),
                   Positioned(
-                    top: 0,
-                    right: 10,
+                    top: 8,
+                    right: 16,
                     child: _OpeningCloseButton(
                       onTap: () => _enterDex(context),
                     ),
@@ -1319,18 +1441,18 @@ class _OpeningCloseButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: Colors.white.withValues(alpha: 0.62),
+      color: Colors.white.withValues(alpha: 0.48),
       shape: const CircleBorder(),
       child: InkWell(
         customBorder: const CircleBorder(),
         onTap: onTap,
         child: const SizedBox(
-          width: 60,
-          height: 60,
+          width: 48,
+          height: 48,
           child: Icon(
             Icons.close_rounded,
             color: Color(0xFF5F5966),
-            size: 34,
+            size: 26,
           ),
         ),
       ),
@@ -1524,6 +1646,54 @@ int _mainTabIndex(_MainTab tab) {
   };
 }
 
+String? _authEmailValidationMessage(String email) {
+  final value = email.trim().toLowerCase();
+  if (value.isEmpty) {
+    return '이메일을 입력해 주세요.';
+  }
+  if (value.contains(RegExp(r'\s')) ||
+      '@'.allMatches(value).length != 1 ||
+      value.startsWith('@') ||
+      value.endsWith('@')) {
+    return '이메일 형식을 다시 확인해 주세요.';
+  }
+
+  final parts = value.split('@');
+  final local = parts.first;
+  final domain = parts.last;
+  if (local.isEmpty ||
+      domain.isEmpty ||
+      local.startsWith('.') ||
+      local.endsWith('.') ||
+      local.contains('..') ||
+      domain.startsWith('.') ||
+      domain.endsWith('.') ||
+      domain.contains('..') ||
+      !domain.contains('.')) {
+    return '이메일 형식을 다시 확인해 주세요.';
+  }
+
+  final domainParts = domain.split('.');
+  if (domainParts.any((part) => part.isEmpty) || domainParts.last.length < 2) {
+    return '이메일 도메인을 다시 확인해 주세요.';
+  }
+
+  const commonDomainCorrections = <String, String>{
+    'naver.co': 'naver.com',
+    'naver.con': 'naver.com',
+    'gmail.co': 'gmail.com',
+    'gmail.con': 'gmail.com',
+    'hanmail.co': 'hanmail.net',
+    'daum.co': 'daum.net',
+  };
+  final correction = commonDomainCorrections[domain];
+  if (correction != null) {
+    return '$correction 주소가 맞는지 확인해 주세요.';
+  }
+
+  return null;
+}
+
 void _openMainTab(BuildContext context, _MainTab tab) {
   if (_activeMainTab.value != tab) {
     _activeMainTab.value = tab;
@@ -1679,7 +1849,9 @@ class _MainShellScreenState extends State<_MainShellScreen> {
     _mainShellMounted = true;
     _activeMainTab.value = widget.initialTab;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_authSession.value.needsDisplayName) {
+      if (!mounted ||
+          _passwordResetFlowActive ||
+          !_authSession.value.needsDisplayName) {
         return;
       }
       Navigator.of(context).push(
@@ -1714,7 +1886,12 @@ class _MainShellScreenState extends State<_MainShellScreen> {
 }
 
 class AuthScreen extends StatefulWidget {
-  const AuthScreen({super.key});
+  const AuthScreen({
+    super.key,
+    this.initialMessage,
+  });
+
+  final String? initialMessage;
 
   @override
   State<AuthScreen> createState() => _AuthScreenState();
@@ -1724,8 +1901,15 @@ class _AuthScreenState extends State<AuthScreen> {
   final TextEditingController _emailController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
   bool _signingUp = false;
+  bool _resettingPassword = false;
   bool _busy = false;
   String? _message;
+
+  @override
+  void initState() {
+    super.initState();
+    _message = widget.initialMessage;
+  }
 
   @override
   void dispose() {
@@ -1738,9 +1922,10 @@ class _AuthScreenState extends State<AuthScreen> {
     final email = _emailController.text.trim();
     final password = _passwordController.text;
     final signingUp = _signingUp;
-    if (email.isEmpty || password.length < 6) {
+    final emailMessage = _authEmailValidationMessage(email);
+    if (emailMessage != null || password.length < 6) {
       setState(() {
-        _message = '이메일과 6자 이상 비밀번호를 입력해 주세요.';
+        _message = emailMessage ?? '비밀번호는 6자 이상 입력해 주세요.';
       });
       return;
     }
@@ -1749,6 +1934,7 @@ class _AuthScreenState extends State<AuthScreen> {
       _busy = true;
       _message = null;
     });
+    _passwordResetEmailRequested = false;
 
     final result = signingUp
         ? await _supabaseAppService.signUpWithPassword(
@@ -1804,9 +1990,10 @@ class _AuthScreenState extends State<AuthScreen> {
 
   Future<void> _sendPasswordResetEmail() async {
     final email = _emailController.text.trim();
-    if (email.isEmpty) {
+    final emailMessage = _authEmailValidationMessage(email);
+    if (emailMessage != null) {
       setState(() {
-        _message = '비밀번호를 재설정할 이메일을 먼저 입력해 주세요.';
+        _message = emailMessage;
       });
       return;
     }
@@ -1818,6 +2005,7 @@ class _AuthScreenState extends State<AuthScreen> {
 
     final result = await _supabaseAppService.sendPasswordResetEmail(
       email: email,
+      redirectTo: _passwordResetRedirectUrl,
     );
 
     if (!mounted) {
@@ -1827,6 +2015,7 @@ class _AuthScreenState extends State<AuthScreen> {
     setState(() {
       _busy = false;
       if (result.status == SupabaseConnectionStatus.ready) {
+        _passwordResetEmailRequested = true;
         _message = '비밀번호 재설정 메일을 보냈어요. 메일함에서 링크를 확인해 주세요.';
         return;
       }
@@ -1836,12 +2025,35 @@ class _AuthScreenState extends State<AuthScreen> {
     });
   }
 
+  void _openPasswordResetMode() {
+    setState(() {
+      _signingUp = false;
+      _resettingPassword = true;
+      _passwordController.clear();
+      _message = null;
+    });
+  }
+
+  void _returnToLoginMode() {
+    setState(() {
+      _resettingPassword = false;
+      _signingUp = false;
+      _message = null;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
-    final title = _signingUp ? '회원가입' : '로그인';
-    final description = _signingUp
-        ? '가입 후 받은 확인 메일을 눌러야 로그인할 수 있어요.'
-        : '로그인하면 구름을 수집하고 배지를 얻을 수 있어요.';
+    final title = _resettingPassword
+        ? '비밀번호 재설정'
+        : _signingUp
+            ? '회원가입'
+            : '로그인';
+    final description = _resettingPassword
+        ? '가입한 이메일로 인증 링크를 보내드릴게요. 메일 인증을 완료하면 새 비밀번호를 설정할 수 있어요.'
+        : _signingUp
+            ? '가입 후 받은 확인 메일을 눌러야 로그인할 수 있어요.'
+            : '로그인하면 구름을 수집하고 배지를 얻을 수 있어요.';
     return Scaffold(
       backgroundColor: CloudColors.background,
       body: Stack(
@@ -1873,7 +2085,9 @@ class _AuthScreenState extends State<AuthScreen> {
                         Row(
                           children: [
                             _FeedBackButton(
-                              onTap: () => Navigator.of(context).pop(),
+                              onTap: _resettingPassword
+                                  ? _returnToLoginMode
+                                  : () => Navigator.of(context).pop(),
                             ),
                             const SizedBox(width: 12),
                             Expanded(
@@ -1907,33 +2121,42 @@ class _AuthScreenState extends State<AuthScreen> {
                         TextField(
                           controller: _emailController,
                           keyboardType: TextInputType.emailAddress,
-                          textInputAction: TextInputAction.next,
+                          textInputAction: _resettingPassword
+                              ? TextInputAction.done
+                              : TextInputAction.next,
+                          onSubmitted: (_) {
+                            if (_resettingPassword && !_busy) {
+                              _sendPasswordResetEmail();
+                            }
+                          },
                           decoration: const InputDecoration(
                             labelText: '이메일',
                             prefixIcon: Icon(Icons.mail_outline_rounded),
                           ),
                         ),
-                        const SizedBox(height: 12),
-                        TextField(
-                          controller: _passwordController,
-                          obscureText: true,
-                          textInputAction: TextInputAction.done,
-                          onSubmitted: (_) {
-                            if (!_busy) {
-                              _submit();
-                            }
-                          },
-                          decoration: const InputDecoration(
-                            labelText: '비밀번호',
-                            prefixIcon: Icon(Icons.lock_outline_rounded),
+                        if (!_resettingPassword) ...[
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: _passwordController,
+                            obscureText: true,
+                            textInputAction: TextInputAction.done,
+                            onSubmitted: (_) {
+                              if (!_busy) {
+                                _submit();
+                              }
+                            },
+                            decoration: const InputDecoration(
+                              labelText: '비밀번호',
+                              prefixIcon: Icon(Icons.lock_outline_rounded),
+                            ),
                           ),
-                        ),
-                        if (!_signingUp) ...[
+                        ],
+                        if (!_signingUp && !_resettingPassword) ...[
                           const SizedBox(height: 6),
                           Align(
                             alignment: Alignment.centerRight,
                             child: TextButton(
-                              onPressed: _busy ? null : _sendPasswordResetEmail,
+                              onPressed: _busy ? null : _openPasswordResetMode,
                               child: const Text('비밀번호를 잊으셨나요?'),
                             ),
                           ),
@@ -1955,7 +2178,11 @@ class _AuthScreenState extends State<AuthScreen> {
                         SizedBox(
                           width: double.infinity,
                           child: FilledButton.icon(
-                            onPressed: _busy ? null : _submit,
+                            onPressed: _busy
+                                ? null
+                                : _resettingPassword
+                                    ? _sendPasswordResetEmail
+                                    : _submit,
                             icon: _busy
                                 ? const SizedBox(
                                     width: 16,
@@ -1965,10 +2192,18 @@ class _AuthScreenState extends State<AuthScreen> {
                                       color: Colors.white,
                                     ),
                                   )
-                                : Icon(_signingUp
-                                    ? Icons.person_add_alt_rounded
-                                    : Icons.login_rounded),
-                            label: Text(_busy ? '처리 중' : title),
+                                : Icon(_resettingPassword
+                                    ? Icons.mark_email_read_outlined
+                                    : _signingUp
+                                        ? Icons.person_add_alt_rounded
+                                        : Icons.login_rounded),
+                            label: Text(
+                              _busy
+                                  ? '처리 중'
+                                  : _resettingPassword
+                                      ? '인증 메일 받기'
+                                      : title,
+                            ),
                           ),
                         ),
                         const SizedBox(height: 8),
@@ -1978,13 +2213,21 @@ class _AuthScreenState extends State<AuthScreen> {
                             onPressed: _busy
                                 ? null
                                 : () {
-                                    setState(() {
-                                      _signingUp = !_signingUp;
-                                      _message = null;
-                                    });
+                                    if (_resettingPassword) {
+                                      _returnToLoginMode();
+                                    } else {
+                                      setState(() {
+                                        _signingUp = !_signingUp;
+                                        _message = null;
+                                      });
+                                    }
                                   },
                             child: Text(
-                              _signingUp ? '이미 계정이 있어요' : '계정이 없으면 회원가입',
+                              _resettingPassword
+                                  ? '로그인으로 돌아가기'
+                                  : _signingUp
+                                      ? '이미 계정이 있어요'
+                                      : '계정이 없으면 회원가입',
                             ),
                           ),
                         ),
@@ -2522,6 +2765,257 @@ class _PasswordChangeScreenState extends State<PasswordChangeScreen> {
   }
 }
 
+class PasswordResetScreen extends StatefulWidget {
+  const PasswordResetScreen({super.key});
+
+  @override
+  State<PasswordResetScreen> createState() => _PasswordResetScreenState();
+}
+
+class _PasswordResetScreenState extends State<PasswordResetScreen> {
+  final TextEditingController _newPasswordController = TextEditingController();
+  final TextEditingController _confirmPasswordController =
+      TextEditingController();
+  bool _busy = false;
+  String? _message;
+
+  @override
+  void dispose() {
+    _newPasswordController.dispose();
+    _confirmPasswordController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    final newPassword = _newPasswordController.text;
+    final confirmPassword = _confirmPasswordController.text;
+
+    if (newPassword.length < 6) {
+      setState(() {
+        _message = '새 비밀번호는 6자 이상 입력해 주세요.';
+      });
+      return;
+    }
+
+    if (newPassword != confirmPassword) {
+      setState(() {
+        _message = '새 비밀번호가 서로 같지 않아요.';
+      });
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _message = null;
+    });
+
+    final result = await _supabaseAppService.updateRecoveredPassword(
+      newPassword: newPassword,
+    );
+
+    if (!mounted) {
+      return;
+    }
+
+    if (result.status == SupabaseConnectionStatus.ready) {
+      await _returnToAuthScreen(
+        message: '비밀번호를 변경했어요. 새 비밀번호로 로그인해 주세요.',
+      );
+      return;
+    }
+
+    setState(() {
+      _busy = false;
+      _message = _passwordResetMessage(result);
+    });
+  }
+
+  Future<void> _cancel() async {
+    if (_busy) {
+      return;
+    }
+    await _returnToAuthScreen(
+      message: '비밀번호 재설정을 취소했어요. 다시 필요하면 메일을 받아 주세요.',
+    );
+  }
+
+  Future<void> _returnToAuthScreen({required String message}) async {
+    try {
+      await _supabaseAppService.signOut();
+    } catch (error, stackTrace) {
+      debugPrint('Supabase sign out after password reset failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+    }
+    _passwordResetFlowActive = false;
+    _syncAuthSession();
+    _appState.value = app_data.AppState.empty();
+    if (!mounted) {
+      return;
+    }
+    Navigator.of(context).pushAndRemoveUntil(
+      _softPageRoute(AuthScreen(initialMessage: message)),
+      (_) => false,
+    );
+  }
+
+  String _passwordResetMessage(SupabaseConnectionResult result) {
+    if (result.status == SupabaseConnectionStatus.disabled) {
+      return 'Supabase 설정이 없어 비밀번호를 변경할 수 없어요.';
+    }
+    final message = result.message?.toLowerCase() ?? '';
+    if (message.contains('session') ||
+        message.contains('expired') ||
+        message.contains('invalid')) {
+      return '재설정 링크가 만료됐어요. 로그인 화면에서 메일을 다시 받아 주세요.';
+    }
+    return '비밀번호를 변경하지 못했어요. 잠시 후 다시 시도해 주세요.';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      child: Scaffold(
+        backgroundColor: CloudColors.background,
+        body: Stack(
+          children: [
+            const Positioned.fill(child: SkyBackdrop()),
+            SafeArea(
+              child: Center(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(22, 20, 22, 24),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      maxWidth: CloudLayout.maxContentWidth,
+                    ),
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(22),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.88),
+                        borderRadius: BorderRadius.circular(28),
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.92),
+                        ),
+                        boxShadow: CloudShadow.card,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Row(
+                            children: [
+                              _FeedBackButton(onTap: _cancel),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  '새 비밀번호 설정',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .titleLarge
+                                      ?.copyWith(
+                                        color: CloudColors.textPrimary,
+                                        fontSize: 26,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: 0,
+                                      ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            '메일 링크 확인이 완료됐어요. 앞으로 사용할 새 비밀번호를 입력해 주세요.',
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodyMedium
+                                ?.copyWith(
+                                  color: CloudColors.textSecondary,
+                                  fontSize: 13,
+                                  height: 1.45,
+                                  letterSpacing: 0,
+                                ),
+                          ),
+                          const SizedBox(height: 22),
+                          TextField(
+                            controller: _newPasswordController,
+                            obscureText: true,
+                            textInputAction: TextInputAction.next,
+                            decoration: const InputDecoration(
+                              labelText: '새 비밀번호',
+                              prefixIcon: Icon(Icons.lock_reset_rounded),
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: _confirmPasswordController,
+                            obscureText: true,
+                            textInputAction: TextInputAction.done,
+                            onSubmitted: (_) {
+                              if (!_busy) {
+                                _save();
+                              }
+                            },
+                            decoration: const InputDecoration(
+                              labelText: '새 비밀번호 확인',
+                              prefixIcon: Icon(Icons.check_circle_outline),
+                            ),
+                          ),
+                          if (_message != null) ...[
+                            const SizedBox(height: 12),
+                            Text(
+                              _message!,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .bodySmall
+                                  ?.copyWith(
+                                    color: CloudColors.textSecondary,
+                                    fontSize: 12,
+                                    height: 1.4,
+                                    letterSpacing: 0,
+                                  ),
+                            ),
+                          ],
+                          const SizedBox(height: 20),
+                          SizedBox(
+                            width: double.infinity,
+                            child: FilledButton.icon(
+                              onPressed: _busy ? null : _save,
+                              icon: _busy
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: Colors.white,
+                                      ),
+                                    )
+                                  : const Icon(Icons.check_rounded),
+                              label: Text(_busy ? '변경 중' : '비밀번호 변경'),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          SizedBox(
+                            width: double.infinity,
+                            child: TextButton(
+                              onPressed: _busy ? null : _cancel,
+                              child: const Text('로그인으로 돌아가기'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class CameraCaptureScreen extends StatefulWidget {
   const CameraCaptureScreen({
     super.key,
@@ -2755,15 +3249,15 @@ class _CameraIconButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: Colors.black.withValues(alpha: 0.28),
+      color: Colors.black.withValues(alpha: 0.22),
       shape: const CircleBorder(),
       child: InkWell(
         customBorder: const CircleBorder(),
         onTap: onTap,
         child: SizedBox(
-          width: 48,
-          height: 48,
-          child: Icon(icon, color: Colors.white, size: 28),
+          width: 44,
+          height: 44,
+          child: Icon(icon, color: Colors.white, size: 24),
         ),
       ),
     );
@@ -2848,7 +3342,18 @@ class _CloudDexScreenState extends State<CloudDexScreen> {
     if (targetIndex != -1 && targetIndex != _selectedIndex) {
       setState(() => _selectedIndex = targetIndex);
     }
-    _clearCaptureDexNotice(notice);
+    _markCloudTypeViewed(notice.cloudType, notice);
+  }
+
+  void _markCloudTypeViewed(
+    CloudType cloudType, [
+    _CaptureDexNotice? notice,
+  ]) {
+    final currentNotice = notice ?? _captureDexNotice.value;
+    if (currentNotice != null && currentNotice.cloudType == cloudType) {
+      _clearCaptureDexNotice(currentNotice);
+    }
+    unawaited(_clearUnseenCloudTypes([cloudType]));
   }
 
   @override
@@ -2899,6 +3404,33 @@ class _CloudDexScreenState extends State<CloudDexScreen> {
                                           sections,
                                         );
                                       },
+                                      onSendToFriend: () {
+                                        final capture = _captureById(
+                                          visibleState,
+                                          captureNotice.captureId,
+                                        );
+                                        if (capture == null ||
+                                            !_hasCapturedPhotoData(
+                                              capture.photoDataUrl,
+                                            )) {
+                                          ScaffoldMessenger.of(context)
+                                            ..hideCurrentSnackBar()
+                                            ..showSnackBar(
+                                              const SnackBar(
+                                                content: Text(
+                                                  '친구에게 보낼 사진을 찾지 못했어요.',
+                                                ),
+                                              ),
+                                            );
+                                          return;
+                                        }
+                                        Navigator.of(context).push(
+                                          _softPageRoute(
+                                            SkyFriendSendScreen(
+                                                capture: capture),
+                                          ),
+                                        );
+                                      },
                                       onDismiss: () {
                                         _clearCaptureDexNotice(captureNotice);
                                       },
@@ -2914,14 +3446,14 @@ class _CloudDexScreenState extends State<CloudDexScreen> {
                                     child: _AchievementEarnedNoticeCard(
                                       notice: achievementNotice,
                                       onViewAchievements: () {
-                                        _clearAchievementNotice(
-                                          achievementNotice,
-                                        );
+                                        final highlightBadgeIds =
+                                            achievementNotice.badgeIds;
+                                        unawaited(_markAchievementsViewed());
                                         Navigator.of(context).push(
                                           _softPageRoute(
                                             AchievementListScreen(
                                               highlightBadgeIds:
-                                                  achievementNotice.badgeIds,
+                                                  highlightBadgeIds,
                                             ),
                                           ),
                                         );
@@ -3004,10 +3536,21 @@ class _CloudDexScreenState extends State<CloudDexScreen> {
                                           itemCount: section.items.length,
                                           itemBuilder: (context, index) {
                                             final item = section.items[index];
+                                            final highlighted =
+                                                highlightedCloudTypes
+                                                    .contains(item.cloudType);
+                                            final canClearNotice =
+                                                captureNotice?.cloudType ==
+                                                    item.cloudType;
                                             return _CloudDexCard(
                                               data: item,
-                                              highlighted: highlightedCloudTypes
-                                                  .contains(item.cloudType),
+                                              highlighted: highlighted,
+                                              onViewed: highlighted ||
+                                                      canClearNotice
+                                                  ? () => _markCloudTypeViewed(
+                                                        item.cloudType,
+                                                      )
+                                                  : null,
                                             );
                                           },
                                         ),
@@ -3199,10 +3742,12 @@ class _CloudDexTopNoticePadding extends StatelessWidget {
 class _CloudDexCaptureNoticeCard extends StatelessWidget {
   const _CloudDexCaptureNoticeCard({
     required this.onViewMoment,
+    required this.onSendToFriend,
     required this.onDismiss,
   });
 
   final VoidCallback onViewMoment;
+  final VoidCallback onSendToFriend;
   final VoidCallback onDismiss;
 
   @override
@@ -3281,10 +3826,22 @@ class _CloudDexCaptureNoticeCard extends StatelessWidget {
           const SizedBox(height: 10),
           Align(
             alignment: Alignment.centerRight,
-            child: _CloudDexNoticeActionButton(
-              onPressed: onViewMoment,
-              label: '담긴 순간 보기',
-              color: CloudColors.accent,
+            child: Wrap(
+              alignment: WrapAlignment.end,
+              spacing: 8,
+              runSpacing: 2,
+              children: [
+                _CloudDexNoticeActionButton(
+                  onPressed: onSendToFriend,
+                  label: '친구에게 보내기',
+                  color: CloudColors.textSecondary,
+                ),
+                _CloudDexNoticeActionButton(
+                  onPressed: onViewMoment,
+                  label: '담긴 순간 보기',
+                  color: CloudColors.accent,
+                ),
+              ],
             ),
           ),
         ],
@@ -3507,10 +4064,12 @@ class _CloudDexCard extends StatelessWidget {
   const _CloudDexCard({
     required this.data,
     this.highlighted = false,
+    this.onViewed,
   });
 
   final _AtlasItemData data;
   final bool highlighted;
+  final VoidCallback? onViewed;
 
   @override
   Widget build(BuildContext context) {
@@ -3698,9 +4257,7 @@ class _CloudDexCard extends StatelessWidget {
       child: InkWell(
         borderRadius: radius,
         onTap: () {
-          if (isHighlighted) {
-            unawaited(_clearUnseenCloudTypes([data.cloudType]));
-          }
+          onViewed?.call();
           Navigator.of(context).push(
             _softPageRoute(_CloudDexDetailScreen(data: data)),
           );
@@ -4674,6 +5231,45 @@ class TimelapseScreen extends StatefulWidget {
 
 class _TimelapseScreenState extends State<TimelapseScreen> {
   int _selectedIndex = 0;
+  String? _lastTimelapseSyncSignature;
+
+  void _scheduleTimelapseRecordSync(
+    app_data.AppState state,
+    DateTime today,
+  ) {
+    final signature =
+        '${_dateOnlyFrom(today).toIso8601String()}:${state.captures.length}:${state.timelapseRecords.length}';
+    if (_lastTimelapseSyncSignature == signature) {
+      return;
+    }
+    _lastTimelapseSyncSignature = signature;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) {
+        return;
+      }
+      unawaited(_syncTimelapseRecords(today));
+    });
+  }
+
+  Future<void> _syncTimelapseRecords(DateTime today) async {
+    final current = _appState.value;
+    final next = app_data.ensureTimelapseRecords(
+      currentState: current,
+      today: today,
+      createdAt: DateTime.now(),
+    );
+    if (next.timelapseRecords.length == current.timelapseRecords.length) {
+      return;
+    }
+    _appState.value = next;
+    await _persistCurrentUserAppState(next);
+  }
+
+  void _openTimelapsePlayer(_TimelapseItem item) {
+    Navigator.of(context).push(
+      _softPageRoute(_TimelapsePlayerScreen(item: item)),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -4685,8 +5281,11 @@ class _TimelapseScreenState extends State<TimelapseScreen> {
           builder: (context, appState, _) {
             final visibleState =
                 auth.isSignedIn ? appState : app_data.AppState.empty();
-            final sections =
-                _timelapseSectionsForState(visibleState, _todayDate());
+            final today = _todayDate();
+            if (auth.isSignedIn) {
+              _scheduleTimelapseRecordSync(visibleState, today);
+            }
+            final sections = _timelapseSectionsForState(visibleState);
             final selectedIndex = _selectedIndex.clamp(0, sections.length - 1);
             final section = sections[selectedIndex];
 
@@ -4763,7 +5362,11 @@ class _TimelapseScreenState extends State<TimelapseScreen> {
                                               i < section.items.length;
                                               i++) ...[
                                             _TimelapseCard(
-                                                item: section.items[i]),
+                                              item: section.items[i],
+                                              onTap: () => _openTimelapsePlayer(
+                                                section.items[i],
+                                              ),
+                                            ),
                                             if (i != section.items.length - 1)
                                               const SizedBox(height: 14),
                                           ],
@@ -4951,104 +5554,133 @@ class _TimelapseEmptyState extends StatelessWidget {
 }
 
 class _TimelapseCard extends StatelessWidget {
-  const _TimelapseCard({required this.item});
+  const _TimelapseCard({
+    required this.item,
+    required this.onTap,
+  });
 
   final _TimelapseItem item;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: CloudColors.surfaceWarm,
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.9)),
-        boxShadow: CloudShadow.card,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          AspectRatio(
-            aspectRatio: 16 / 9,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(16),
-              child: Stack(
-                fit: StackFit.expand,
+        onTap: onTap,
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: CloudColors.surfaceWarm,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.9)),
+            boxShadow: CloudShadow.card,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              AspectRatio(
+                aspectRatio: 16 / 9,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      _SkyPhotoImage(
+                        source: item.thumbnailPhotoDataUrl,
+                        fit: BoxFit.cover,
+                        fallback: CustomPaint(
+                          painter: _FeedCloudPainter(
+                            accentColor: item.color,
+                            drawingType: item.drawingType,
+                          ),
+                        ),
+                      ),
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                              Colors.transparent,
+                              CloudColors.textPrimary.withValues(alpha: 0.12),
+                            ],
+                          ),
+                        ),
+                      ),
+                      Center(
+                        child: Container(
+                          width: 58,
+                          height: 58,
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.76),
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(
+                            Icons.play_arrow_rounded,
+                            color: CloudColors.accent,
+                            size: 38,
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        right: 10,
+                        bottom: 10,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.28),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            item.duration,
+                            style:
+                                Theme.of(context).textTheme.bodySmall?.copyWith(
+                                      color: Colors.white,
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                item.title,
+                style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                      color: CloudColors.textPrimary,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0,
+                    ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
                 children: [
-                  CustomPaint(
-                    painter: _FeedCloudPainter(
-                      accentColor: item.color,
-                      drawingType: item.drawingType,
-                    ),
+                  _TimelapseMetaPill(
+                    icon: Icons.calendar_today_rounded,
+                    label: item.range,
                   ),
-                  Center(
-                    child: Container(
-                      width: 58,
-                      height: 58,
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.76),
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(
-                        Icons.play_arrow_rounded,
-                        color: CloudColors.accent,
-                        size: 38,
-                      ),
-                    ),
-                  ),
-                  Positioned(
-                    right: 10,
-                    bottom: 10,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 9,
-                        vertical: 5,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.28),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        item.duration,
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                              color: Colors.white,
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
-                            ),
-                      ),
-                    ),
+                  _TimelapseMetaPill(
+                    icon: Icons.photo_library_rounded,
+                    label: item.count,
                   ),
                 ],
               ),
-            ),
-          ),
-          const SizedBox(height: 14),
-          Text(
-            item.title,
-            style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                  color: CloudColors.textPrimary,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 0,
-                ),
-          ),
-          const SizedBox(height: 6),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              _TimelapseMetaPill(
-                icon: Icons.calendar_today_rounded,
-                label: item.range,
-              ),
-              _TimelapseMetaPill(
-                icon: Icons.photo_library_rounded,
-                label: item.count,
-              ),
             ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -5090,6 +5722,237 @@ class _TimelapseMetaPill extends StatelessWidget {
   }
 }
 
+class _TimelapsePlayerScreen extends StatefulWidget {
+  const _TimelapsePlayerScreen({
+    required this.item,
+  });
+
+  final _TimelapseItem item;
+
+  @override
+  State<_TimelapsePlayerScreen> createState() => _TimelapsePlayerScreenState();
+}
+
+class _TimelapsePlayerScreenState extends State<_TimelapsePlayerScreen> {
+  Timer? _timer;
+  int _frameIndex = 0;
+  bool _playing = true;
+
+  List<String> get _frames => widget.item.framePhotoDataUrls;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_frames.length > 1) {
+      _startTimer();
+    } else {
+      _playing = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _startTimer() {
+    _timer?.cancel();
+    _timer = Timer.periodic(const Duration(milliseconds: 900), (_) {
+      if (!mounted || _frames.isEmpty) {
+        return;
+      }
+      setState(() {
+        _frameIndex = (_frameIndex + 1) % _frames.length;
+      });
+    });
+  }
+
+  void _togglePlayback() {
+    if (_frames.length <= 1) {
+      return;
+    }
+    setState(() {
+      _playing = !_playing;
+    });
+    if (_playing) {
+      _startTimer();
+    } else {
+      _timer?.cancel();
+    }
+  }
+
+  void _showPreviousFrame() {
+    if (_frames.isEmpty) {
+      return;
+    }
+    setState(() {
+      _frameIndex = (_frameIndex - 1 + _frames.length) % _frames.length;
+    });
+  }
+
+  void _showNextFrame() {
+    if (_frames.isEmpty) {
+      return;
+    }
+    setState(() {
+      _frameIndex = (_frameIndex + 1) % _frames.length;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final frame = _frames.isEmpty ? null : _frames[_frameIndex];
+    return Scaffold(
+      backgroundColor: CloudColors.background,
+      body: Stack(
+        children: [
+          const Positioned.fill(child: SkyBackdrop()),
+          SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(
+                CloudLayout.screenPadding,
+                20,
+                CloudLayout.screenPadding,
+                24,
+              ),
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    maxWidth: CloudLayout.maxContentWidth,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          _FeedBackButton(
+                            onTap: () => Navigator.of(context).pop(),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              widget.item.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleLarge
+                                  ?.copyWith(
+                                    color: CloudColors.textPrimary,
+                                    fontSize: 24,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 0,
+                                  ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      Text(
+                        widget.item.range,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: CloudColors.textSecondary,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0,
+                            ),
+                      ),
+                      const SizedBox(height: 18),
+                      Expanded(
+                        child: Center(
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(22),
+                            child: AspectRatio(
+                              aspectRatio: 16 / 9,
+                              child: ColoredBox(
+                                color: CloudColors.textPrimary,
+                                child: _SkyPhotoImage(
+                                  source: frame,
+                                  fit: BoxFit.contain,
+                                  fallback: CustomPaint(
+                                    painter: _FeedCloudPainter(
+                                      accentColor: widget.item.color,
+                                      drawingType: widget.item.drawingType,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 18),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.78),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.9),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            IconButton(
+                              tooltip: '이전 사진',
+                              onPressed: _showPreviousFrame,
+                              icon: const Icon(Icons.skip_previous_rounded),
+                              color: CloudColors.textSecondary,
+                            ),
+                            IconButton.filled(
+                              tooltip: _playing ? '일시정지' : '재생',
+                              onPressed: _togglePlayback,
+                              style: IconButton.styleFrom(
+                                backgroundColor: CloudColors.accent,
+                                foregroundColor: Colors.white,
+                              ),
+                              icon: Icon(
+                                _playing
+                                    ? Icons.pause_rounded
+                                    : Icons.play_arrow_rounded,
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: '다음 사진',
+                              onPressed: _showNextFrame,
+                              icon: const Icon(Icons.skip_next_rounded),
+                              color: CloudColors.textSecondary,
+                            ),
+                            const Spacer(),
+                            Text(
+                              _frames.isEmpty
+                                  ? '0 / 0'
+                                  : '${_frameIndex + 1} / ${_frames.length}',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .bodySmall
+                                  ?.copyWith(
+                                    color: CloudColors.textSecondary,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: 0,
+                                  ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _TimelapseSection {
   const _TimelapseSection({
     required this.label,
@@ -5116,6 +5979,8 @@ class _TimelapseItem {
     required this.duration,
     required this.color,
     required this.drawingType,
+    required this.thumbnailPhotoDataUrl,
+    required this.framePhotoDataUrls,
   });
 
   final String title;
@@ -5124,66 +5989,49 @@ class _TimelapseItem {
   final String duration;
   final Color color;
   final _DexDrawingType drawingType;
+  final String thumbnailPhotoDataUrl;
+  final List<String> framePhotoDataUrls;
 }
 
 List<_TimelapseSection> _timelapseSectionsForState(
   app_data.AppState state,
-  DateTime today,
 ) {
-  final captures = _visibleDomainCaptures(state).toList()
-    ..sort((a, b) => a.capturedAt.compareTo(b.capturedAt));
+  final records = [...state.timelapseRecords]..sort((a, b) {
+      final periodCompare = b.periodEnd.compareTo(a.periodEnd);
+      if (periodCompare != 0) {
+        return periodCompare;
+      }
+      return b.createdAt.compareTo(a.createdAt);
+    });
   return [
-    _weeklyTimelapseSection(captures, today),
-    _seasonalTimelapseSection(captures, today),
-    _yearlyTimelapseSection(captures, today),
+    _weeklyTimelapseSection(records),
+    _seasonalTimelapseSection(records),
+    _yearlyTimelapseSection(records),
   ];
 }
 
 _TimelapseSection _weeklyTimelapseSection(
-  List<app_data.SkyCapture> captures,
-  DateTime today,
+  List<app_data.TimelapseRecord> records,
 ) {
-  final currentWeekStart = _weekStartDate(today);
-  final weekStart = currentWeekStart.subtract(const Duration(days: 7));
-  final weekEnd = weekStart.add(const Duration(days: 6));
-  final weekCaptures = _capturesInRange(captures, weekStart, weekEnd);
-  final items = weekCaptures.isEmpty
-      ? const <_TimelapseItem>[]
-      : [
-          _timelapseItemFromCaptures(
-            title: '지난 주 하늘',
-            range: _formatTimelapseDateRange(weekStart, weekEnd),
-            captures: weekCaptures,
-          ),
-        ];
+  final items = _timelapseItemsForType(records, app_data.TimelapseType.weekly);
 
   return _TimelapseSection(
     label: '일주일',
     title: '주간 타임랩스',
     description: items.isEmpty
-        ? '이번 주가 끝나면 타임랩스를 볼 수 있어요'
-        : '지난 주에 담은 하늘을 이어 만든 짧은 기록이에요',
-    emptyTitle: '지난 주에 담은 하늘이 없어요',
-    emptyDescription: '이번 주가 끝나면 이번 주 하늘을 이어볼 수 있어요.',
+        ? '한 주가 끝나면 타임랩스를 볼 수 있어요'
+        : '완료된 주간 하늘을 실제 사진으로 이어 만든 기록이에요',
+    emptyTitle: '완성된 주간 타임랩스가 없어요',
+    emptyDescription: '지난 주에 사진을 담았다면 잠시 후 이곳에 저장돼요.',
     items: items,
   );
 }
 
 _TimelapseSection _seasonalTimelapseSection(
-  List<app_data.SkyCapture> captures,
-  DateTime today,
+  List<app_data.TimelapseRecord> records,
 ) {
-  final season = _previousCompletedSeason(today);
-  final seasonCaptures = _capturesInRange(captures, season.start, season.end);
-  final items = seasonCaptures.isEmpty
-      ? const <_TimelapseItem>[]
-      : [
-          _timelapseItemFromCaptures(
-            title: '${season.name} 하늘 모음',
-            range: _formatTimelapseMonthRange(season.start, season.end),
-            captures: seasonCaptures,
-          ),
-        ];
+  final items =
+      _timelapseItemsForType(records, app_data.TimelapseType.seasonal);
 
   return _TimelapseSection(
     label: '계절별',
@@ -5197,22 +6045,9 @@ _TimelapseSection _seasonalTimelapseSection(
 }
 
 _TimelapseSection _yearlyTimelapseSection(
-  List<app_data.SkyCapture> captures,
-  DateTime today,
+  List<app_data.TimelapseRecord> records,
 ) {
-  final year = today.year - 1;
-  final yearStart = DateTime(year);
-  final yearEnd = DateTime(year, 12, 31);
-  final yearCaptures = _capturesInRange(captures, yearStart, yearEnd);
-  final items = yearCaptures.isEmpty
-      ? const <_TimelapseItem>[]
-      : [
-          _timelapseItemFromCaptures(
-            title: '$year 나의 하늘',
-            range: '$year.01 - 12',
-            captures: yearCaptures,
-          ),
-        ];
+  final items = _timelapseItemsForType(records, app_data.TimelapseType.yearly);
 
   return _TimelapseSection(
     label: '1년',
@@ -5225,92 +6060,47 @@ _TimelapseSection _yearlyTimelapseSection(
   );
 }
 
-List<app_data.SkyCapture> _capturesInRange(
-  List<app_data.SkyCapture> captures,
-  DateTime start,
-  DateTime end,
+List<_TimelapseItem> _timelapseItemsForType(
+  List<app_data.TimelapseRecord> records,
+  app_data.TimelapseType type,
 ) {
-  final startDate = _dateOnlyFrom(start);
-  final endDate = _dateOnlyFrom(end);
   return [
-    for (final capture in captures)
-      if (!_dateOnlyFrom(capture.capturedAt).isBefore(startDate) &&
-          !_dateOnlyFrom(capture.capturedAt).isAfter(endDate))
-        capture,
+    for (final record in records)
+      if (record.type == type && record.framePhotoDataUrls.isNotEmpty)
+        _timelapseItemFromRecord(record),
   ];
 }
 
-_TimelapseItem _timelapseItemFromCaptures({
-  required String title,
-  required String range,
-  required List<app_data.SkyCapture> captures,
-}) {
-  final representative = captures.last;
-  final cloudType = _legacyCloudType(representative.cloudType);
+_TimelapseItem _timelapseItemFromRecord(app_data.TimelapseRecord record) {
+  final cloudType = _timelapseCoverCloudType(record.coverCloudType);
   return _TimelapseItem(
-    title: title,
-    range: range,
-    count: '${captures.length}장',
-    duration: _timelapseDurationLabel(captures.length),
+    title: record.title,
+    range: record.rangeLabel,
+    count: '${record.framePhotoDataUrls.length}장',
+    duration: _timelapseDurationLabel(record.framePhotoDataUrls.length),
     color: _legacyColorForCloudType(cloudType),
     drawingType: _legacyDrawingForCloudType(cloudType),
+    thumbnailPhotoDataUrl: record.thumbnailPhotoDataUrl,
+    framePhotoDataUrls: record.framePhotoDataUrls,
   );
+}
+
+app_data.CloudType _timelapseCoverDomainCloudType(String value) {
+  for (final type in app_data.CloudType.values) {
+    if (type.name == value) {
+      return type;
+    }
+  }
+  return app_data.CloudType.cumulus;
+}
+
+CloudType _timelapseCoverCloudType(String value) {
+  return _legacyCloudType(_timelapseCoverDomainCloudType(value));
 }
 
 String _timelapseDurationLabel(int captureCount) {
   final seconds = (captureCount * 4).clamp(6, 45).toInt();
   return '00:${seconds.toString().padLeft(2, '0')}';
-}
-
-DateTime _weekStartDate(DateTime date) {
-  final day = _dateOnlyFrom(date);
-  return day.subtract(Duration(days: day.weekday - DateTime.monday));
-}
-
-_SeasonPeriod _previousCompletedSeason(DateTime today) {
-  final currentSeason = _seasonForDate(today);
-  return _seasonForDate(currentSeason.start.subtract(const Duration(days: 1)));
-}
-
-_SeasonPeriod _seasonForDate(DateTime date) {
-  final year = date.year;
-  final month = date.month;
-  if (month >= 3 && month <= 5) {
-    return _SeasonPeriod('봄', DateTime(year, 3), DateTime(year, 5, 31));
-  }
-  if (month >= 6 && month <= 8) {
-    return _SeasonPeriod('여름', DateTime(year, 6), DateTime(year, 8, 31));
-  }
-  if (month >= 9 && month <= 11) {
-    return _SeasonPeriod('가을', DateTime(year, 9), DateTime(year, 11, 30));
-  }
-  if (month == 12) {
-    return _SeasonPeriod('겨울', DateTime(year, 12), DateTime(year + 1, 3, 0));
-  }
-  return _SeasonPeriod('겨울', DateTime(year - 1, 12), DateTime(year, 3, 0));
-}
-
-String _formatTimelapseDateRange(DateTime start, DateTime end) {
-  final startLabel =
-      '${start.year}.${start.month.toString().padLeft(2, '0')}.${start.day.toString().padLeft(2, '0')}';
-  final endLabel =
-      '${end.month.toString().padLeft(2, '0')}.${end.day.toString().padLeft(2, '0')}';
-  return '$startLabel - $endLabel';
-}
-
-String _formatTimelapseMonthRange(DateTime start, DateTime end) {
-  if (start.year == end.year) {
-    return '${start.year}.${start.month.toString().padLeft(2, '0')} - ${end.month.toString().padLeft(2, '0')}';
-  }
-  return '${start.year}.${start.month.toString().padLeft(2, '0')} - ${end.year}.${end.month.toString().padLeft(2, '0')}';
-}
-
-class _SeasonPeriod {
-  const _SeasonPeriod(this.name, this.start, this.end);
-
-  final String name;
-  final DateTime start;
-  final DateTime end;
 }
 
 Color _demoStyleColor(String styleKey) {
@@ -5334,6 +6124,17 @@ _DexDrawingType _demoStyleDrawingType(String styleKey) {
 
 class MySkyScreen extends StatelessWidget {
   const MySkyScreen({super.key});
+
+  void _openAchievements(BuildContext context) {
+    final highlightBadgeIds =
+        List<String>.unmodifiable(_appState.value.unseenBadgeIds);
+    unawaited(_markAchievementsViewed());
+    Navigator.of(context).push(
+      _softPageRoute(
+        AchievementListScreen(highlightBadgeIds: highlightBadgeIds),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -5372,11 +6173,7 @@ class MySkyScreen extends StatelessWidget {
                                         height: CloudLayout.sectionGap),
                                     _MyAchievementPreview(
                                       onViewAll: () =>
-                                          Navigator.of(context).push(
-                                        _softPageRoute(
-                                          const AchievementListScreen(),
-                                        ),
-                                      ),
+                                          _openAchievements(context),
                                     ),
                                     const SizedBox(
                                         height: CloudLayout.sectionGap),
@@ -5424,6 +6221,12 @@ class _AccountActionCard extends StatelessWidget {
   void _changePassword(BuildContext context) {
     Navigator.of(context).push(
       _softPageRoute(const PasswordChangeScreen()),
+    );
+  }
+
+  void _openFriends(BuildContext context) {
+    Navigator.of(context).push(
+      _softPageRoute(const FriendsScreen()),
     );
   }
 
@@ -5523,6 +6326,12 @@ class _AccountActionCard extends StatelessWidget {
                     Text('·', style: actionSeparatorStyle),
                     TextButton(
                       style: actionButtonStyle,
+                      onPressed: () => _openFriends(context),
+                      child: const Text('친구'),
+                    ),
+                    Text('·', style: actionSeparatorStyle),
+                    TextButton(
+                      style: actionButtonStyle,
                       onPressed: () => _signOut(context),
                       child: const Text('로그아웃'),
                     ),
@@ -5535,6 +6344,1686 @@ class _AccountActionCard extends StatelessWidget {
       ),
     );
   }
+}
+
+class FriendsScreen extends StatefulWidget {
+  const FriendsScreen({super.key});
+
+  @override
+  State<FriendsScreen> createState() => _FriendsScreenState();
+}
+
+class _FriendsScreenState extends State<FriendsScreen> {
+  final TextEditingController _friendCodeController = TextEditingController();
+  app_data.FriendDashboard? _dashboard;
+  bool _loading = true;
+  bool _sending = false;
+  String? _acceptingRequestId;
+  String? _message;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadDashboard();
+  }
+
+  @override
+  void dispose() {
+    _friendCodeController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadDashboard() async {
+    final userId = _currentUserId;
+    final repository = _remoteFriendRepository();
+    if (userId == null || repository == null) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _dashboard = null;
+        _loading = false;
+        _message = repository == null
+            ? '친구 기능은 Supabase 연결 후 사용할 수 있어요.'
+            : '로그인 후 친구 기능을 사용할 수 있어요.';
+      });
+      return;
+    }
+
+    setState(() => _loading = true);
+    try {
+      final dashboard = await repository.fetchDashboard(
+        userId: userId,
+        displayName: _currentDisplayName(),
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _dashboard = dashboard;
+        _loading = false;
+        _message = null;
+      });
+      unawaited(_applyFriendAchievementProgress(dashboard.friends.length));
+    } catch (error, stackTrace) {
+      debugPrint('Friend dashboard load failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _dashboard = null;
+        _loading = false;
+        _message = '친구 정보를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.';
+      });
+    }
+  }
+
+  Future<void> _sendFriendRequest() async {
+    final userId = _currentUserId;
+    final repository = _remoteFriendRepository();
+    if (userId == null || repository == null || _sending) {
+      return;
+    }
+
+    setState(() {
+      _sending = true;
+      _message = null;
+    });
+
+    try {
+      await repository.sendFriendRequest(
+        requesterId: userId,
+        friendCode: _friendCodeController.text,
+      );
+      _friendCodeController.clear();
+      await _loadDashboard();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _message = '친구 요청을 보냈어요.';
+      });
+    } on app_data.FriendFeatureException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _message = error.message;
+      });
+    } catch (error, stackTrace) {
+      debugPrint('Friend request failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _message = '친구 요청을 보내지 못했어요.';
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _sending = false);
+      }
+    }
+  }
+
+  Future<void> _acceptFriendRequest(app_data.FriendListItem item) async {
+    final userId = _currentUserId;
+    final repository = _remoteFriendRepository();
+    if (userId == null ||
+        repository == null ||
+        _acceptingRequestId == item.friendship.id) {
+      return;
+    }
+
+    setState(() {
+      _acceptingRequestId = item.friendship.id;
+      _message = null;
+    });
+
+    try {
+      await repository.acceptFriendRequest(
+        friendshipId: item.friendship.id,
+        userId: userId,
+      );
+      await _loadDashboard();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _message = '${item.profile.displayName}님과 하늘 친구가 되었어요.';
+      });
+    } catch (error, stackTrace) {
+      debugPrint('Friend accept failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _message = '친구 요청을 수락하지 못했어요.';
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _acceptingRequestId = null);
+      }
+    }
+  }
+
+  void _copyFriendCode(String friendCode) {
+    Clipboard.setData(ClipboardData(text: friendCode));
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('친구 코드를 복사했어요.')),
+    );
+  }
+
+  void _openConversation(app_data.FriendListItem item) {
+    Navigator.of(context).push(
+      _softPageRoute(
+        SkyConversationScreen(friend: item.profile),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dashboard = _dashboard;
+    return Scaffold(
+      backgroundColor: CloudColors.background,
+      body: Stack(
+        children: [
+          const Positioned.fill(child: SkyBackdrop()),
+          SafeArea(
+            child: RefreshIndicator(
+              color: CloudColors.accent,
+              onRefresh: _loadDashboard,
+              child: CustomScrollView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                slivers: [
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                        CloudLayout.screenPadding,
+                        20,
+                        CloudLayout.screenPadding,
+                        8,
+                      ),
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            maxWidth: CloudLayout.maxContentWidth,
+                          ),
+                          child: Row(
+                            children: [
+                              _FeedBackButton(
+                                onTap: () => Navigator.of(context).pop(),
+                              ),
+                              const SizedBox(width: 12),
+                              Text(
+                                '하늘 친구',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleLarge
+                                    ?.copyWith(
+                                      color: CloudColors.textPrimary,
+                                      fontSize: 26,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: 0,
+                                    ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                        CloudLayout.screenPadding,
+                        12,
+                        CloudLayout.screenPadding,
+                        28,
+                      ),
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            maxWidth: CloudLayout.maxContentWidth,
+                          ),
+                          child: _loading
+                              ? const _FriendPanel(
+                                  child: Center(
+                                    child: Padding(
+                                      padding: EdgeInsets.all(18),
+                                      child: CircularProgressIndicator(
+                                        color: CloudColors.accent,
+                                      ),
+                                    ),
+                                  ),
+                                )
+                              : Column(
+                                  children: [
+                                    if (dashboard == null)
+                                      _FriendPanel(
+                                        child: _FriendEmptyText(
+                                          _message ?? '친구 정보를 불러오지 못했어요.',
+                                        ),
+                                      )
+                                    else ...[
+                                      _FriendCodePanel(
+                                        profile: dashboard.myProfile,
+                                        onCopy: _copyFriendCode,
+                                      ),
+                                      const SizedBox(height: 12),
+                                      _FriendRequestPanel(
+                                        controller: _friendCodeController,
+                                        sending: _sending,
+                                        onSend: _sendFriendRequest,
+                                      ),
+                                      const SizedBox(height: 12),
+                                      if (_message != null)
+                                        _FriendPanel(
+                                          child: Text(
+                                            _message!,
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .bodySmall
+                                                ?.copyWith(
+                                                  color:
+                                                      CloudColors.textSecondary,
+                                                  fontSize: 12,
+                                                  height: 1.4,
+                                                  letterSpacing: 0,
+                                                ),
+                                          ),
+                                        ),
+                                      if (_message != null)
+                                        const SizedBox(height: 12),
+                                      _FriendListPanel(
+                                        title:
+                                            '받은 요청 ${dashboard.receivedRequests.length}',
+                                        emptyText: '받은 친구 요청이 없어요.',
+                                        items: dashboard.receivedRequests,
+                                        acceptingRequestId: _acceptingRequestId,
+                                        onAccept: _acceptFriendRequest,
+                                      ),
+                                      const SizedBox(height: 12),
+                                      _FriendListPanel(
+                                        title: '친구 ${dashboard.friends.length}',
+                                        emptyText: '아직 연결된 하늘 친구가 없어요.',
+                                        items: dashboard.friends,
+                                        onOpenConversation: _openConversation,
+                                      ),
+                                      const SizedBox(height: 12),
+                                      _FriendListPanel(
+                                        title:
+                                            '보낸 요청 ${dashboard.sentRequests.length}',
+                                        emptyText: '보낸 친구 요청이 없어요.',
+                                        items: dashboard.sentRequests,
+                                        trailingLabel: '대기 중',
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FriendPanel extends StatelessWidget {
+  const _FriendPanel({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.78),
+        borderRadius: BorderRadius.circular(CloudRadius.card),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.92)),
+        boxShadow: CloudShadow.card,
+      ),
+      child: child,
+    );
+  }
+}
+
+class _FriendCodePanel extends StatelessWidget {
+  const _FriendCodePanel({
+    required this.profile,
+    required this.onCopy,
+  });
+
+  final app_data.UserProfile profile;
+  final ValueChanged<String> onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    return _FriendPanel(
+      child: Row(
+        children: [
+          const Icon(Icons.people_alt_rounded, color: CloudColors.accent),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '내 친구 코드',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: CloudColors.textSecondary,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0,
+                      ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  profile.friendCode,
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                        color: CloudColors.textPrimary,
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1.8,
+                      ),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: '친구 코드 복사',
+            onPressed: () => onCopy(profile.friendCode),
+            icon: const Icon(Icons.copy_rounded),
+            color: CloudColors.accent,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FriendRequestPanel extends StatelessWidget {
+  const _FriendRequestPanel({
+    required this.controller,
+    required this.sending,
+    required this.onSend,
+  });
+
+  final TextEditingController controller;
+  final bool sending;
+  final VoidCallback onSend;
+
+  @override
+  Widget build(BuildContext context) {
+    return _FriendPanel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '친구 코드 입력',
+            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: CloudColors.textPrimary,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0,
+                ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: controller,
+                  textCapitalization: TextCapitalization.characters,
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) {
+                    if (!sending) {
+                      onSend();
+                    }
+                  },
+                  decoration: const InputDecoration(
+                    hintText: '예: GROOM7A',
+                    prefixIcon: Icon(Icons.tag_rounded),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                onPressed: sending ? null : onSend,
+                child: Text(sending ? '전송 중' : '요청'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FriendListPanel extends StatelessWidget {
+  const _FriendListPanel({
+    required this.title,
+    required this.emptyText,
+    required this.items,
+    this.acceptingRequestId,
+    this.onAccept,
+    this.onOpenConversation,
+    this.conversationLabel = '하늘 대화',
+    this.trailingLabel,
+  });
+
+  final String title;
+  final String emptyText;
+  final List<app_data.FriendListItem> items;
+  final String? acceptingRequestId;
+  final ValueChanged<app_data.FriendListItem>? onAccept;
+  final ValueChanged<app_data.FriendListItem>? onOpenConversation;
+  final String conversationLabel;
+  final String? trailingLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    return _FriendPanel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: CloudColors.textPrimary,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0,
+                ),
+          ),
+          const SizedBox(height: 10),
+          if (items.isEmpty)
+            _FriendEmptyText(emptyText)
+          else
+            for (var index = 0; index < items.length; index += 1) ...[
+              if (index > 0)
+                Divider(
+                  height: 18,
+                  color: CloudColors.lockBorder.withValues(alpha: 0.58),
+                ),
+              _FriendListTile(
+                item: items[index],
+                accepting: acceptingRequestId == items[index].friendship.id,
+                onAccept: onAccept,
+                onOpenConversation: onOpenConversation,
+                conversationLabel: conversationLabel,
+                trailingLabel: trailingLabel,
+              ),
+            ],
+        ],
+      ),
+    );
+  }
+}
+
+class _FriendListTile extends StatelessWidget {
+  const _FriendListTile({
+    required this.item,
+    required this.accepting,
+    this.onAccept,
+    this.onOpenConversation,
+    this.conversationLabel = '하늘 대화',
+    this.trailingLabel,
+  });
+
+  final app_data.FriendListItem item;
+  final bool accepting;
+  final ValueChanged<app_data.FriendListItem>? onAccept;
+  final ValueChanged<app_data.FriendListItem>? onOpenConversation;
+  final String conversationLabel;
+  final String? trailingLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        CircleAvatar(
+          radius: 17,
+          backgroundColor: CloudColors.accent.withValues(alpha: 0.12),
+          child: const Icon(
+            Icons.person_rounded,
+            size: 18,
+            color: CloudColors.accent,
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                item.profile.displayName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: CloudColors.textPrimary,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 0,
+                    ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                item.profile.friendCode,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: CloudColors.textSecondary,
+                      fontSize: 11,
+                      letterSpacing: 0.6,
+                    ),
+              ),
+            ],
+          ),
+        ),
+        if (onAccept != null)
+          TextButton(
+            onPressed: accepting ? null : () => onAccept!(item),
+            child: Text(accepting ? '수락 중' : '수락'),
+          )
+        else if (onOpenConversation != null)
+          TextButton.icon(
+            onPressed: () => onOpenConversation!(item),
+            icon: const Icon(Icons.chat_bubble_outline_rounded, size: 15),
+            label: Text(conversationLabel),
+          )
+        else if (trailingLabel != null)
+          Text(
+            trailingLabel!,
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: CloudColors.textSecondary,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0,
+                ),
+          ),
+      ],
+    );
+  }
+}
+
+class _FriendEmptyText extends StatelessWidget {
+  const _FriendEmptyText(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      text,
+      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+            color: CloudColors.textSecondary,
+            fontSize: 12,
+            height: 1.45,
+            letterSpacing: 0,
+          ),
+    );
+  }
+}
+
+class SkyFriendSendScreen extends StatefulWidget {
+  const SkyFriendSendScreen({
+    super.key,
+    required this.capture,
+  });
+
+  final app_data.SkyCapture capture;
+
+  @override
+  State<SkyFriendSendScreen> createState() => _SkyFriendSendScreenState();
+}
+
+class _SkyFriendSendScreenState extends State<SkyFriendSendScreen> {
+  app_data.FriendDashboard? _dashboard;
+  bool _loading = true;
+  String? _message;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadFriends();
+  }
+
+  Future<void> _loadFriends() async {
+    final userId = _currentUserId;
+    final repository = _remoteFriendRepository();
+    if (userId == null || repository == null) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _dashboard = null;
+        _loading = false;
+        _message = repository == null
+            ? '친구 기능은 Supabase 연결 후 사용할 수 있어요.'
+            : '로그인 후 친구에게 하늘을 보낼 수 있어요.';
+      });
+      return;
+    }
+
+    setState(() => _loading = true);
+    try {
+      final dashboard = await repository.fetchDashboard(
+        userId: userId,
+        displayName: _currentDisplayName(),
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _dashboard = dashboard;
+        _loading = false;
+        _message = null;
+      });
+    } catch (error, stackTrace) {
+      debugPrint('Friend send list load failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _dashboard = null;
+        _loading = false;
+        _message = '친구 목록을 불러오지 못했어요.';
+      });
+    }
+  }
+
+  void _openConversation(app_data.FriendListItem item) {
+    Navigator.of(context).pushReplacement(
+      _softPageRoute(
+        SkyConversationScreen(
+          friend: item.profile,
+          initialCapture: widget.capture,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dashboard = _dashboard;
+    return Scaffold(
+      backgroundColor: CloudColors.background,
+      body: Stack(
+        children: [
+          const Positioned.fill(child: SkyBackdrop()),
+          SafeArea(
+            child: CustomScrollView(
+              slivers: [
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      CloudLayout.screenPadding,
+                      20,
+                      CloudLayout.screenPadding,
+                      8,
+                    ),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          maxWidth: CloudLayout.maxContentWidth,
+                        ),
+                        child: Row(
+                          children: [
+                            _FeedBackButton(
+                              onTap: () => Navigator.of(context).pop(),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Text(
+                                '친구에게 보내기',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleLarge
+                                    ?.copyWith(
+                                      color: CloudColors.textPrimary,
+                                      fontSize: 25,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: 0,
+                                    ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      CloudLayout.screenPadding,
+                      12,
+                      CloudLayout.screenPadding,
+                      CloudLayout.bottomNavClearance,
+                    ),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          maxWidth: CloudLayout.maxContentWidth,
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            _FriendPanel(
+                              child: Row(
+                                children: [
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(12),
+                                    child: SizedBox(
+                                      width: 72,
+                                      height: 72,
+                                      child: _SkyPhotoImage(
+                                        source: widget.capture.photoDataUrl,
+                                        fit: BoxFit.cover,
+                                        fallback: Container(
+                                          color: CloudColors.lockSurface,
+                                          child: const Icon(
+                                            Icons.image_outlined,
+                                            color: CloudColors.textMuted,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          widget.capture.cloudName,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .bodyMedium
+                                              ?.copyWith(
+                                                color: CloudColors.textPrimary,
+                                                fontSize: 14,
+                                                fontWeight: FontWeight.w800,
+                                                letterSpacing: 0,
+                                              ),
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          '보낼 친구를 선택하면 대화방에서 멘트를 적을 수 있어요.',
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .bodySmall
+                                              ?.copyWith(
+                                                color:
+                                                    CloudColors.textSecondary,
+                                                fontSize: 12,
+                                                height: 1.4,
+                                                letterSpacing: 0,
+                                              ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            if (_loading)
+                              const _FriendPanel(
+                                child: Center(
+                                  child: Padding(
+                                    padding: EdgeInsets.all(18),
+                                    child: CircularProgressIndicator(
+                                      color: CloudColors.accent,
+                                    ),
+                                  ),
+                                ),
+                              )
+                            else if (dashboard == null)
+                              _FriendPanel(
+                                child: _FriendEmptyText(
+                                  _message ?? '친구 목록을 불러오지 못했어요.',
+                                ),
+                              )
+                            else
+                              _FriendListPanel(
+                                title: '보낼 친구 ${dashboard.friends.length}',
+                                emptyText: '아직 연결된 하늘 친구가 없어요.',
+                                items: dashboard.friends,
+                                onOpenConversation: _openConversation,
+                                conversationLabel: '보내기',
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class SkyConversationScreen extends StatefulWidget {
+  const SkyConversationScreen({
+    super.key,
+    required this.friend,
+    this.initialCapture,
+  });
+
+  final app_data.UserProfile friend;
+  final app_data.SkyCapture? initialCapture;
+
+  @override
+  State<SkyConversationScreen> createState() => _SkyConversationScreenState();
+}
+
+class _SkyConversationScreenState extends State<SkyConversationScreen> {
+  final TextEditingController _messageController = TextEditingController();
+  final ScrollController _scrollController = ScrollController();
+  app_data.SkyConversation? _conversation;
+  List<app_data.SkyMessage> _messages = const [];
+  app_data.SkyCapture? _pendingCapture;
+  bool _loading = true;
+  bool _sending = false;
+  String? _message;
+
+  @override
+  void initState() {
+    super.initState();
+    _pendingCapture = widget.initialCapture;
+    _openConversation();
+  }
+
+  @override
+  void dispose() {
+    _messageController.dispose();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _openConversation() async {
+    await _tryOpenConversation(showLoading: true);
+  }
+
+  Future<app_data.SkyConversation?> _tryOpenConversation({
+    required bool showLoading,
+  }) async {
+    final userId = _currentUserId;
+    final repository = _remoteChatRepository();
+    if (userId == null || repository == null) {
+      if (!mounted) {
+        return null;
+      }
+      setState(() {
+        _loading = false;
+        _message = repository == null
+            ? '하늘 대화는 Supabase 연결 후 사용할 수 있어요.'
+            : '로그인 후 하늘 대화를 사용할 수 있어요.';
+      });
+      return null;
+    }
+
+    if (showLoading) {
+      setState(() {
+        _loading = true;
+        _message = null;
+      });
+    } else {
+      setState(() => _message = '대화방 연결을 다시 시도하고 있어요.');
+    }
+
+    try {
+      final conversation = await repository.openDirectConversation(
+        currentUserId: userId,
+        friendUserId: widget.friend.userId,
+      );
+      final messages = await repository.fetchMessages(
+        conversationId: conversation.id,
+      );
+      if (!mounted) {
+        return null;
+      }
+      setState(() {
+        _conversation = conversation;
+        _messages = messages;
+        _loading = false;
+        _message = null;
+      });
+      _scrollToBottom();
+      return conversation;
+    } catch (error, stackTrace) {
+      debugPrint('Conversation open failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (!mounted) {
+        return null;
+      }
+      setState(() {
+        _loading = false;
+        _message = '대화방을 열지 못했어요. 잠시 후 다시 시도해 주세요.';
+      });
+      return null;
+    }
+  }
+
+  Future<void> _reloadMessages() async {
+    final repository = _remoteChatRepository();
+    final conversation = _conversation;
+    if (repository == null || conversation == null) {
+      return;
+    }
+    final messages = await repository.fetchMessages(
+      conversationId: conversation.id,
+    );
+    if (!mounted) {
+      return;
+    }
+    setState(() => _messages = messages);
+    _scrollToBottom();
+  }
+
+  Future<void> _sendMessage() async {
+    if (_sending) {
+      return;
+    }
+    final userId = _currentUserId;
+    final repository = _remoteChatRepository();
+    var conversation = _conversation;
+    final body = _messageController.text.trim();
+    final capture = _pendingCapture;
+    if (userId == null || repository == null) {
+      return;
+    }
+    if (body.isEmpty && capture == null) {
+      setState(() => _message = '보낼 내용을 입력해 주세요.');
+      return;
+    }
+
+    setState(() {
+      _sending = true;
+      _message = null;
+    });
+
+    try {
+      conversation ??= await _tryOpenConversation(showLoading: false);
+      if (conversation == null) {
+        if (mounted) {
+          setState(() => _sending = false);
+        }
+        return;
+      }
+
+      String? imagePath;
+      if (capture != null) {
+        final payload = _feedImageUploadPayload(capture.photoDataUrl);
+        if (payload == null) {
+          throw const app_data.ChatFeatureException('사진을 보낼 수 없어요.');
+        }
+        imagePath = await repository.uploadChatImage(
+          userId: userId,
+          fileName: 'chat_${capture.id}.${payload.extension}',
+          bytes: payload.bytes,
+          contentType: payload.contentType,
+        );
+      }
+
+      await repository.createMessage(
+        conversationId: conversation.id,
+        senderId: userId,
+        body: body,
+        imagePath: imagePath,
+        cloudType: capture?.cloudType.name,
+        cloudName: capture?.cloudName,
+        sourceCaptureId: capture?.id,
+      );
+      if (!mounted) {
+        return;
+      }
+      _messageController.clear();
+      setState(() {
+        _pendingCapture = null;
+        _sending = false;
+      });
+      await _reloadMessages();
+    } catch (error, stackTrace) {
+      debugPrint('Message send failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _sending = false;
+        _message = error is app_data.ChatFeatureException
+            ? error.message
+            : '메시지를 보내지 못했어요.';
+      });
+    }
+  }
+
+  void _scrollToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_scrollController.hasClients) {
+        return;
+      }
+      _scrollController.animateTo(
+        _scrollController.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOut,
+      );
+    });
+  }
+
+  void _openPhotoPicker() {
+    final captures = _shareablePhotoCaptures(_appState.value);
+    if (captures.isEmpty) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(content: Text('보낼 수 있는 촬영 사진이 없어요.')),
+        );
+      return;
+    }
+
+    showModalBottomSheet<void>(
+      context: context,
+      useSafeArea: true,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        return DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.62,
+          minChildSize: 0.34,
+          maxChildSize: 0.86,
+          builder: (context, scrollController) {
+            return _ChatPhotoPickerSheet(
+              captures: captures,
+              scrollController: scrollController,
+              onSelected: (capture) {
+                Navigator.of(sheetContext).pop();
+                setState(() => _pendingCapture = capture);
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final currentUserId = _currentUserId;
+    return Scaffold(
+      backgroundColor: CloudColors.background,
+      body: Stack(
+        children: [
+          const Positioned.fill(child: SkyBackdrop()),
+          SafeArea(
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    CloudLayout.screenPadding,
+                    16,
+                    CloudLayout.screenPadding,
+                    10,
+                  ),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        maxWidth: CloudLayout.maxContentWidth,
+                      ),
+                      child: Row(
+                        children: [
+                          _FeedBackButton(
+                            onTap: () => Navigator.of(context).pop(),
+                          ),
+                          const SizedBox(width: 12),
+                          CircleAvatar(
+                            radius: 18,
+                            backgroundColor:
+                                CloudColors.accent.withValues(alpha: 0.12),
+                            child: const Icon(
+                              Icons.person_rounded,
+                              size: 19,
+                              color: CloudColors.accent,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  widget.friend.displayName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodyLarge
+                                      ?.copyWith(
+                                        color: CloudColors.textPrimary,
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: 0,
+                                      ),
+                                ),
+                                Text(
+                                  '하늘 대화',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodySmall
+                                      ?.copyWith(
+                                        color: CloudColors.textSecondary,
+                                        fontSize: 11,
+                                        letterSpacing: 0,
+                                      ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: '새로고침',
+                            onPressed: _loading ? null : _reloadMessages,
+                            icon: const Icon(Icons.refresh_rounded),
+                            color: CloudColors.textSecondary,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        maxWidth: CloudLayout.maxContentWidth,
+                      ),
+                      child: _loading
+                          ? const Center(
+                              child: CircularProgressIndicator(
+                                color: CloudColors.accent,
+                              ),
+                            )
+                          : _message != null && _messages.isEmpty
+                              ? _ChatEmptyPanel(message: _message!)
+                              : ListView.builder(
+                                  controller: _scrollController,
+                                  padding: const EdgeInsets.fromLTRB(
+                                    CloudLayout.screenPadding,
+                                    10,
+                                    CloudLayout.screenPadding,
+                                    18,
+                                  ),
+                                  itemCount:
+                                      _messages.isEmpty ? 1 : _messages.length,
+                                  itemBuilder: (context, index) {
+                                    if (_messages.isEmpty) {
+                                      return const _ChatEmptyPanel(
+                                        message: '아직 주고받은 하늘이 없어요.',
+                                      );
+                                    }
+                                    final message = _messages[index];
+                                    return _ChatMessageBubble(
+                                      message: message,
+                                      mine: message.senderId == currentUserId,
+                                    );
+                                  },
+                                ),
+                    ),
+                  ),
+                ),
+                if (_message != null && _messages.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: CloudLayout.screenPadding,
+                    ),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          maxWidth: CloudLayout.maxContentWidth,
+                        ),
+                        child: Text(
+                          _message!,
+                          style:
+                              Theme.of(context).textTheme.bodySmall?.copyWith(
+                                    color: CloudColors.textSecondary,
+                                    fontSize: 12,
+                                    letterSpacing: 0,
+                                  ),
+                        ),
+                      ),
+                    ),
+                  ),
+                _ChatInputBar(
+                  controller: _messageController,
+                  pendingCapture: _pendingCapture,
+                  sending: _sending,
+                  onAttachPhoto: _openPhotoPicker,
+                  onRemovePhoto: () => setState(() => _pendingCapture = null),
+                  onSend: _sendMessage,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ChatEmptyPanel extends StatelessWidget {
+  const _ChatEmptyPanel({required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Container(
+        width: double.infinity,
+        margin: const EdgeInsets.symmetric(vertical: 24),
+        padding: const EdgeInsets.all(22),
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: 0.72),
+          borderRadius: BorderRadius.circular(CloudRadius.card),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.9)),
+          boxShadow: CloudShadow.card,
+        ),
+        child: Text(
+          message,
+          textAlign: TextAlign.center,
+          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: CloudColors.textSecondary,
+                fontSize: 13,
+                height: 1.4,
+                letterSpacing: 0,
+              ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ChatMessageBubble extends StatelessWidget {
+  const _ChatMessageBubble({
+    required this.message,
+    required this.mine,
+  });
+
+  final app_data.SkyMessage message;
+  final bool mine;
+
+  @override
+  Widget build(BuildContext context) {
+    final imageSource = message.imageUrl ?? message.imagePath;
+    final hasImage = imageSource != null && imageSource.trim().isNotEmpty;
+    final hasBody = message.body.trim().isNotEmpty;
+    final cloudType = _cloudTypeFromRemote(message.cloudType);
+    final fallbackColor = cloudType == null
+        ? CloudColors.lockSurface
+        : _legacyColorForCloudType(cloudType).withValues(alpha: 0.16);
+
+    return Align(
+      alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 330),
+        margin: const EdgeInsets.only(bottom: 10),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: mine
+              ? CloudColors.accent.withValues(alpha: 0.95)
+              : Colors.white.withValues(alpha: 0.84),
+          borderRadius: BorderRadius.only(
+            topLeft: const Radius.circular(18),
+            topRight: const Radius.circular(18),
+            bottomLeft: Radius.circular(mine ? 18 : 6),
+            bottomRight: Radius.circular(mine ? 6 : 18),
+          ),
+          boxShadow: CloudShadow.card,
+        ),
+        child: Column(
+          crossAxisAlignment:
+              mine ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (hasImage) ...[
+              ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: AspectRatio(
+                  aspectRatio: 4 / 5,
+                  child: _SkyPhotoImage(
+                    source: imageSource,
+                    fit: BoxFit.cover,
+                    fallback: Container(
+                      color: fallbackColor,
+                      child: const Icon(
+                        Icons.image_not_supported_outlined,
+                        color: CloudColors.textMuted,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (message.cloudName != null && message.cloudName!.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 7),
+                  child: Text(
+                    message.cloudName!,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: mine
+                              ? Colors.white.withValues(alpha: 0.86)
+                              : CloudColors.textSecondary,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0,
+                        ),
+                  ),
+                ),
+            ],
+            if (hasBody) ...[
+              if (hasImage) const SizedBox(height: 8),
+              Text(
+                message.body,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: mine ? Colors.white : CloudColors.textPrimary,
+                      fontSize: 13,
+                      height: 1.4,
+                      letterSpacing: 0,
+                    ),
+              ),
+            ],
+            const SizedBox(height: 5),
+            Text(
+              _formatChatMessageTime(message.createdAt),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: mine
+                        ? Colors.white.withValues(alpha: 0.72)
+                        : CloudColors.textMuted,
+                    fontSize: 10,
+                    letterSpacing: 0,
+                  ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ChatInputBar extends StatelessWidget {
+  const _ChatInputBar({
+    required this.controller,
+    required this.pendingCapture,
+    required this.sending,
+    required this.onAttachPhoto,
+    required this.onRemovePhoto,
+    required this.onSend,
+  });
+
+  final TextEditingController controller;
+  final app_data.SkyCapture? pendingCapture;
+  final bool sending;
+  final VoidCallback onAttachPhoto;
+  final VoidCallback onRemovePhoto;
+  final VoidCallback onSend;
+
+  @override
+  Widget build(BuildContext context) {
+    final capture = pendingCapture;
+    return SafeArea(
+      top: false,
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(
+          CloudLayout.screenPadding,
+          8,
+          CloudLayout.screenPadding,
+          12,
+        ),
+        decoration: BoxDecoration(
+          color: CloudColors.background.withValues(alpha: 0.96),
+          border: Border(
+            top: BorderSide(
+              color: CloudColors.lockBorder.withValues(alpha: 0.46),
+            ),
+          ),
+        ),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(
+              maxWidth: CloudLayout.maxContentWidth,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (capture != null) ...[
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.76),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.9),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(10),
+                          child: SizedBox(
+                            width: 48,
+                            height: 48,
+                            child: _SkyPhotoImage(
+                              source: capture.photoDataUrl,
+                              fit: BoxFit.cover,
+                              fallback: Container(
+                                color: CloudColors.lockSurface,
+                                child: const Icon(
+                                  Icons.image_outlined,
+                                  color: CloudColors.textMuted,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            capture.cloudName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style:
+                                Theme.of(context).textTheme.bodySmall?.copyWith(
+                                      color: CloudColors.textPrimary,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w800,
+                                      letterSpacing: 0,
+                                    ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: '사진 빼기',
+                          onPressed: sending ? null : onRemovePhoto,
+                          icon: const Icon(Icons.close_rounded),
+                          color: CloudColors.textSecondary,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                Row(
+                  children: [
+                    IconButton(
+                      tooltip: '사진 선택',
+                      onPressed: sending ? null : onAttachPhoto,
+                      icon: const Icon(Icons.image_rounded),
+                      color: CloudColors.accent,
+                    ),
+                    Expanded(
+                      child: TextField(
+                        controller: controller,
+                        enabled: !sending,
+                        keyboardType: TextInputType.multiline,
+                        minLines: 1,
+                        maxLines: 4,
+                        textInputAction: TextInputAction.newline,
+                        enableSuggestions: true,
+                        autocorrect: true,
+                        decoration: const InputDecoration(
+                          hintText: '짧은 멘트를 남겨보세요',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: sending ? null : onSend,
+                      child: Text(sending ? '전송 중' : '보내기'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ChatPhotoPickerSheet extends StatelessWidget {
+  const _ChatPhotoPickerSheet({
+    required this.captures,
+    required this.scrollController,
+    required this.onSelected,
+  });
+
+  final List<app_data.SkyCapture> captures;
+  final ScrollController scrollController;
+  final ValueChanged<app_data.SkyCapture> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: const BoxDecoration(
+        color: CloudColors.background,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      child: ListView.separated(
+        controller: scrollController,
+        padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
+        itemBuilder: (context, index) {
+          if (index == 0) {
+            return Text(
+              '보낼 하늘 선택',
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    color: CloudColors.textPrimary,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0,
+                  ),
+            );
+          }
+          final capture = captures[index - 1];
+          return InkWell(
+            onTap: () => onSelected(capture),
+            borderRadius: BorderRadius.circular(16),
+            child: Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.76),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: Colors.white.withValues(alpha: 0.9)),
+              ),
+              child: Row(
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: SizedBox(
+                      width: 70,
+                      height: 70,
+                      child: _SkyPhotoImage(
+                        source: capture.photoDataUrl,
+                        fit: BoxFit.cover,
+                        fallback: Container(
+                          color: CloudColors.lockSurface,
+                          child: const Icon(
+                            Icons.image_outlined,
+                            color: CloudColors.textMuted,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          capture.cloudName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style:
+                              Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                    color: CloudColors.textPrimary,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: 0,
+                                  ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          _formatCaptureDate(capture.capturedAt),
+                          style:
+                              Theme.of(context).textTheme.bodySmall?.copyWith(
+                                    color: CloudColors.textSecondary,
+                                    fontSize: 11,
+                                    letterSpacing: 0,
+                                  ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Icon(
+                    Icons.chevron_right_rounded,
+                    color: CloudColors.textSecondary,
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+        separatorBuilder: (_, __) => const SizedBox(height: 10),
+        itemCount: captures.length + 1,
+      ),
+    );
+  }
+}
+
+String _formatChatMessageTime(DateTime date) {
+  final local = date.toLocal();
+  final hour = local.hour.toString().padLeft(2, '0');
+  final minute = local.minute.toString().padLeft(2, '0');
+  return '$hour:$minute';
 }
 
 class _MySkyHeader extends StatelessWidget {
@@ -5647,8 +8136,75 @@ class _MyProfileCloudPainter extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-class _MyStatsRow extends StatelessWidget {
+class _MyStatsRow extends StatefulWidget {
   const _MyStatsRow();
+
+  @override
+  State<_MyStatsRow> createState() => _MyStatsRowState();
+}
+
+class _MyStatsRowState extends State<_MyStatsRow> {
+  int? _friendCount;
+  bool _loadingFriendCount = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadFriendCount();
+  }
+
+  Future<void> _loadFriendCount() async {
+    if (_loadingFriendCount) {
+      return;
+    }
+    final userId = _currentUserId;
+    final repository = _remoteFriendRepository();
+    if (userId == null || repository == null) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _friendCount = 0;
+        _loadingFriendCount = false;
+      });
+      return;
+    }
+
+    setState(() => _loadingFriendCount = true);
+    try {
+      final dashboard = await repository.fetchDashboard(
+        userId: userId,
+        displayName: _currentDisplayName(),
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _friendCount = dashboard.friends.length;
+        _loadingFriendCount = false;
+      });
+    } catch (error, stackTrace) {
+      debugPrint('Friend count fetch failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _friendCount = null;
+        _loadingFriendCount = false;
+      });
+    }
+  }
+
+  Future<void> _openFriends() async {
+    await Navigator.of(context).push(
+      _softPageRoute(const FriendsScreen()),
+    );
+    if (!mounted) {
+      return;
+    }
+    unawaited(_loadFriendCount());
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -5673,8 +8229,13 @@ class _MyStatsRow extends StatelessWidget {
             const SizedBox(width: 12),
             Expanded(
               child: _MyStatCard(
-                value: '${_currentCaptureStreak(appState)}',
-                label: '연속 기록',
+                value: _loadingFriendCount
+                    ? '-'
+                    : _friendCount == null
+                        ? '-'
+                        : '$_friendCount',
+                label: '하늘 친구',
+                onTap: _openFriends,
               ),
             ),
           ],
@@ -5688,18 +8249,21 @@ class _MyStatCard extends StatelessWidget {
   const _MyStatCard({
     required this.value,
     required this.label,
+    this.onTap,
   });
 
   final String value;
   final String label;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    final radius = BorderRadius.circular(CloudRadius.card);
+    final child = Container(
       height: 82,
       decoration: BoxDecoration(
         color: CloudColors.surface,
-        borderRadius: BorderRadius.circular(CloudRadius.card),
+        borderRadius: radius,
         border: Border.all(color: Colors.white.withValues(alpha: 0.9)),
         boxShadow: CloudShadow.card,
       ),
@@ -5725,6 +8289,20 @@ class _MyStatCard extends StatelessWidget {
                 ),
           ),
         ],
+      ),
+    );
+
+    if (onTap == null) {
+      return child;
+    }
+
+    return Material(
+      color: Colors.transparent,
+      borderRadius: radius,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: radius,
+        child: child,
       ),
     );
   }
@@ -7828,14 +10406,23 @@ class SkyFeedScreen extends StatefulWidget {
   State<SkyFeedScreen> createState() => _SkyFeedScreenState();
 }
 
+enum _FeedScope {
+  all,
+  friends,
+}
+
 class _SkyFeedScreenState extends State<SkyFeedScreen> {
   static final _baseItems =
       _demoModeEnabled ? _demoFeedItems() : const <_FeedItemData>[];
 
   List<_FeedItemData> _remoteItems = const [];
+  Set<String> _friendUserIds = const {};
+  _FeedScope _feedScope = _FeedScope.all;
   bool _loadingRemoteFeed = true;
+  bool _loadingFriendFeed = false;
   bool _remoteFeedFailed = false;
   bool _remoteFeedAvailable = false;
+  bool _friendFeedFailed = false;
 
   late final Map<String, bool> _likedById = {
     for (final item in _baseItems) item.id: item.likedByMe,
@@ -7851,6 +10438,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
     super.initState();
     _feedRefreshSignal.addListener(_handleFeedRefreshSignal);
     _loadRemoteFeed();
+    _loadFriendFeedScope();
   }
 
   @override
@@ -7864,7 +10452,22 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
   }
 
   Future<void> _refreshFeed() async {
-    await _loadRemoteFeed();
+    await Future.wait([
+      _loadRemoteFeed(),
+      _loadFriendFeedScope(),
+    ]);
+  }
+
+  void _selectFeedScope(_FeedScope scope) {
+    if (_feedScope == scope) {
+      return;
+    }
+    setState(() {
+      _feedScope = scope;
+    });
+    if (scope == _FeedScope.friends && _isSignedIn) {
+      unawaited(_loadFriendFeedScope());
+    }
   }
 
   Future<void> _loadRemoteFeed() async {
@@ -7934,6 +10537,11 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
         _loadingRemoteFeed = false;
         _remoteFeedAvailable = true;
       });
+      unawaited(
+        _applyFeedAchievementProgress(
+          posts: _feedAchievementPostsFromItems(items),
+        ),
+      );
     } catch (_) {
       if (!mounted) {
         return;
@@ -7943,6 +10551,59 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
         _loadingRemoteFeed = false;
         _remoteFeedFailed = true;
         _remoteFeedAvailable = false;
+      });
+    }
+  }
+
+  Future<void> _loadFriendFeedScope() async {
+    final repository = _remoteFriendRepository();
+    final userId = _currentUserId;
+    if (repository == null || userId == null) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _friendUserIds = const {};
+        _loadingFriendFeed = false;
+        _friendFeedFailed = false;
+      });
+      return;
+    }
+
+    setState(() {
+      _loadingFriendFeed = true;
+      _friendFeedFailed = false;
+    });
+
+    try {
+      final dashboard = await repository.fetchDashboard(
+        userId: userId,
+        displayName: _currentDisplayName(),
+      );
+      final friendUserIds = {
+        for (final item in dashboard.friends)
+          if (item.profile.userId.isNotEmpty && item.profile.userId != userId)
+            item.profile.userId,
+      };
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _friendUserIds = friendUserIds;
+        _loadingFriendFeed = false;
+        _friendFeedFailed = false;
+      });
+      unawaited(_applyFriendAchievementProgress(dashboard.friends.length));
+    } catch (error, stackTrace) {
+      debugPrint('Supabase friend feed scope fetch failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _friendUserIds = const {};
+        _loadingFriendFeed = false;
+        _friendFeedFailed = true;
       });
     }
   }
@@ -7983,6 +10644,12 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
     });
 
     if (repository == null || !_remoteFeedAvailable) {
+      unawaited(
+        _applyFeedAchievementProgress(
+          firstLike: nextLiked && !previousLiked && item.ownerId != userId,
+          posts: _currentFeedAchievementPosts(),
+        ),
+      );
       return;
     }
 
@@ -7999,6 +10666,13 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
         _likedById[item.id] = likeState.likedByMe;
         _likeCounts[item.id] = likeState.likeCount;
       });
+      unawaited(
+        _applyFeedAchievementProgress(
+          firstLike:
+              likeState.likedByMe && !previousLiked && item.ownerId != userId,
+          posts: _currentFeedAchievementPosts(),
+        ),
+      );
     } catch (error, stackTrace) {
       debugPrint('Supabase feed like sync failed: $error');
       debugPrintStack(stackTrace: stackTrace);
@@ -8017,6 +10691,15 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
         });
       }
     }
+  }
+
+  List<app_data.FeedAchievementPost> _currentFeedAchievementPosts() {
+    final items = _feedItemsForState(
+      appState: _appState.value,
+      remoteItems: _remoteItems,
+      includeLocalItems: _isSignedIn && !_remoteFeedAvailable,
+    );
+    return _feedAchievementPostsFromItems(items, likeCounts: _likeCounts);
   }
 
   void _openCommentsSheet(_FeedItemData item) {
@@ -8064,17 +10747,25 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
       valueListenable: _appState,
       builder: (context, appState, _) {
         final signedIn = _isSignedIn;
-        final items = _feedItemsForState(
+        final allItems = _feedItemsForState(
           appState: appState,
           remoteItems: _remoteItems,
           includeLocalItems: signedIn && !_remoteFeedAvailable,
         );
+        final visibleItems = _feedItemsForScope(
+          items: allItems,
+          scope: _feedScope,
+          friendUserIds: signedIn ? _friendUserIds : const {},
+        );
+        final loadingVisibleFeed = _loadingRemoteFeed ||
+            (_feedScope == _FeedScope.friends && _loadingFriendFeed);
         final latestCapture =
             signedIn ? _latestTodayShareablePhotoCapture(appState) : null;
-        final currentUserFeedItem = _currentUserFeedItem(items);
+        final currentUserFeedItem = _currentUserFeedItem(allItems);
         final showFeedComposeEntry = !_loadingRemoteFeed &&
+            _feedScope == _FeedScope.all &&
             signedIn &&
-            items.isNotEmpty &&
+            allItems.isNotEmpty &&
             currentUserFeedItem == null &&
             latestCapture != null;
         return Scaffold(
@@ -8089,7 +10780,28 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                   slivers: [
                     SliverToBoxAdapter(
                       child: _FeedHeader(
-                        totalCount: items.length,
+                        totalCount: visibleItems.length,
+                        scope: _feedScope,
+                      ),
+                    ),
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(
+                          CloudLayout.screenPadding,
+                          CloudLayout.pageTopGap,
+                          CloudLayout.screenPadding,
+                          0,
+                        ),
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(
+                                maxWidth: CloudLayout.maxContentWidth),
+                            child: _FeedScopeTabs(
+                              selectedScope: _feedScope,
+                              onSelected: _selectFeedScope,
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                     if (showFeedComposeEntry)
@@ -8097,7 +10809,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(
                             CloudLayout.screenPadding,
-                            CloudLayout.pageTopGap,
+                            12,
                             CloudLayout.screenPadding,
                             0,
                           ),
@@ -8116,7 +10828,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                           ),
                         ),
                       ),
-                    if (_loadingRemoteFeed)
+                    if (loadingVisibleFeed)
                       SliverToBoxAdapter(
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(
@@ -8133,7 +10845,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                           ),
                         ),
                       )
-                    else if (items.isEmpty)
+                    else if (visibleItems.isEmpty)
                       SliverToBoxAdapter(
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(
@@ -8146,9 +10858,16 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                               constraints: const BoxConstraints(
                                   maxWidth: CloudLayout.maxContentWidth),
                               child: _FeedEmptyState(
-                                latestCapture: latestCapture,
+                                latestCapture: _feedScope == _FeedScope.all
+                                    ? latestCapture
+                                    : null,
+                                scope: _feedScope,
+                                signedIn: signedIn,
+                                hasFriends: _friendUserIds.isNotEmpty,
                                 remoteFeedFailed: _remoteFeedFailed,
+                                friendFeedFailed: _friendFeedFailed,
                                 onShared: _loadRemoteFeed,
+                                onLogin: () => _openAuthScreen(context),
                               ),
                             ),
                           ),
@@ -8158,23 +10877,22 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                       SliverPadding(
                         padding: EdgeInsets.fromLTRB(
                             CloudLayout.screenPadding,
-                            showFeedComposeEntry
-                                ? 12.0
-                                : CloudLayout.pageTopGap,
+                            showFeedComposeEntry ? 12.0 : 12.0,
                             CloudLayout.screenPadding,
                             CloudLayout.bottomNavClearance),
                         sliver: SliverList(
                           delegate: SliverChildBuilderDelegate(
                             (context, index) {
-                              final item = items[index];
+                              final item = visibleItems[index];
                               return Center(
                                 child: ConstrainedBox(
                                   constraints: const BoxConstraints(
                                       maxWidth: CloudLayout.maxContentWidth),
                                   child: Padding(
                                     padding: EdgeInsets.only(
-                                      bottom:
-                                          index == items.length - 1 ? 0 : 16,
+                                      bottom: index == visibleItems.length - 1
+                                          ? 0
+                                          : 16,
                                     ),
                                     child: _FeedPostCard(
                                       item: item,
@@ -8208,7 +10926,7 @@ class _SkyFeedScreenState extends State<SkyFeedScreen> {
                                 ),
                               );
                             },
-                            childCount: items.length,
+                            childCount: visibleItems.length,
                           ),
                         ),
                       ),
@@ -8259,6 +10977,35 @@ List<_FeedItemData> _feedItemsForState({
   return items;
 }
 
+List<_FeedItemData> _feedItemsForScope({
+  required List<_FeedItemData> items,
+  required _FeedScope scope,
+  required Set<String> friendUserIds,
+}) {
+  return switch (scope) {
+    _FeedScope.all => items,
+    _FeedScope.friends => [
+        for (final item in items)
+          if (friendUserIds.contains(item.ownerId)) item,
+      ],
+  };
+}
+
+List<app_data.FeedAchievementPost> _feedAchievementPostsFromItems(
+  Iterable<_FeedItemData> items, {
+  Map<String, int> likeCounts = const <String, int>{},
+}) {
+  return [
+    for (final item in items)
+      app_data.FeedAchievementPost(
+        ownerId: item.ownerId,
+        feedDate: item.feedDate,
+        likeCount: likeCounts[item.id] ?? item.likeCount,
+        scoreTotal: item.scoreTotal,
+      ),
+  ];
+}
+
 List<_FeedItemData> _localFeedItemsForState(app_data.AppState state) {
   final capturesById = {
     for (final capture in _visibleDomainCaptures(state)) capture.id: capture,
@@ -8295,6 +11042,8 @@ _FeedItemData _feedItemFromLocalPost(
     likeCount: post.likeCount,
     likedByMe: post.likedByMe,
     commentCount: 0,
+    feedDate: post.feedDate,
+    scoreTotal: capture.score.total,
     timeOfDay: _feedTimeOfDay(post.createdAt),
     createdAt: _relativeFeedTime(post.createdAt),
     color: _legacyColorForCloudType(cloudType),
@@ -8336,8 +11085,10 @@ _FeedItemData _feedItemFromRemotePost(
     likeCount: likeState?.likeCount ?? post.likeCount,
     likedByMe: likeState?.likedByMe ?? post.likedByMe,
     commentCount: commentCount,
-    timeOfDay: _feedTimeOfDay(post.updatedAt),
-    createdAt: _relativeFeedTime(post.updatedAt),
+    feedDate: post.feedDate,
+    scoreTotal: post.scoreTotal,
+    timeOfDay: _feedTimeOfDay(post.createdAt),
+    createdAt: _relativeFeedTime(post.createdAt),
     color: color,
     drawingType: drawingType,
     photoDataUrl: imageUrl,
@@ -8383,6 +11134,8 @@ List<_FeedItemData> _demoFeedItems() {
         likeCount: item.likeCount,
         likedByMe: item.likedByMe,
         commentCount: 0,
+        feedDate: _todayFeedDate(),
+        scoreTotal: null,
         timeOfDay: item.timeOfDay,
         createdAt: item.createdAt,
         color: _demoStyleColor(item.styleKey),
@@ -8403,7 +11156,7 @@ String _categoryFeedLabel(CloudDexInfo info) {
 }
 
 String _feedTimeOfDay(DateTime date) {
-  final hour = date.hour;
+  final hour = date.toLocal().hour;
   if (hour >= 17 || hour <= 5) {
     return 'sunset';
   }
@@ -8411,8 +11164,9 @@ String _feedTimeOfDay(DateTime date) {
 }
 
 String _relativeFeedTime(DateTime date) {
-  final difference = DateTime.now().difference(date);
-  if (difference.inMinutes < 1) {
+  final localDate = date.toLocal();
+  final difference = DateTime.now().difference(localDate);
+  if (difference.isNegative || difference.inMinutes < 1) {
     return '방금 전';
   }
   if (difference.inHours < 1) {
@@ -8421,7 +11175,7 @@ String _relativeFeedTime(DateTime date) {
   if (difference.inDays < 1) {
     return '${difference.inHours}시간 전';
   }
-  return '${date.month}월 ${date.day}일';
+  return '${localDate.month}월 ${localDate.day}일';
 }
 
 class _FeedItemData {
@@ -8438,6 +11192,8 @@ class _FeedItemData {
     required this.likeCount,
     required this.likedByMe,
     required this.commentCount,
+    required this.feedDate,
+    required this.scoreTotal,
     required this.timeOfDay,
     required this.createdAt,
     required this.color,
@@ -8459,6 +11215,8 @@ class _FeedItemData {
   final int likeCount;
   final bool likedByMe;
   final int commentCount;
+  final DateTime feedDate;
+  final int? scoreTotal;
   final String timeOfDay;
   final String createdAt;
   final Color color;
@@ -8469,14 +11227,22 @@ class _FeedItemData {
 }
 
 class _FeedHeader extends StatelessWidget {
-  const _FeedHeader({required this.totalCount});
+  const _FeedHeader({
+    required this.totalCount,
+    required this.scope,
+  });
 
   final int totalCount;
+  final _FeedScope scope;
 
   @override
   Widget build(BuildContext context) {
-    final summary =
-        totalCount == 0 ? '아직 공유된 하늘이 없어요' : '오늘 $totalCount개의 하늘이 공유됐어요';
+    final summary = switch (scope) {
+      _FeedScope.all =>
+        totalCount == 0 ? '아직 공유된 하늘이 없어요' : '오늘 $totalCount개의 하늘이 공유됐어요',
+      _FeedScope.friends =>
+        totalCount == 0 ? '친구가 공유한 하늘을 기다리고 있어요' : '친구 $totalCount명의 하늘이 공유됐어요',
+    };
 
     return Container(
       padding: const EdgeInsets.fromLTRB(
@@ -8546,6 +11312,104 @@ class _FeedHeader extends StatelessWidget {
   }
 }
 
+class _FeedScopeTabs extends StatelessWidget {
+  const _FeedScopeTabs({
+    required this.selectedScope,
+    required this.onSelected,
+  });
+
+  final _FeedScope selectedScope;
+  final ValueChanged<_FeedScope> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(5),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.78),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.9)),
+        boxShadow: CloudShadow.card,
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: _FeedScopeTab(
+              label: '전체',
+              icon: Icons.public_rounded,
+              selected: selectedScope == _FeedScope.all,
+              onTap: () => onSelected(_FeedScope.all),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: _FeedScopeTab(
+              label: '친구',
+              icon: Icons.people_alt_rounded,
+              selected: selectedScope == _FeedScope.friends,
+              onTap: () => onSelected(_FeedScope.friends),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _FeedScopeTab extends StatelessWidget {
+  const _FeedScopeTab({
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: selected ? CloudColors.accent : Colors.transparent,
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(14),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOut,
+          height: 40,
+          alignment: Alignment.center,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                size: 17,
+                color: selected ? Colors.white : CloudColors.textSecondary,
+              ),
+              const SizedBox(width: 7),
+              Text(
+                label,
+                style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                      color:
+                          selected ? Colors.white : CloudColors.textSecondary,
+                      fontSize: 14,
+                      fontWeight: selected ? FontWeight.w800 : FontWeight.w700,
+                      letterSpacing: 0,
+                    ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _FeedComposeEntryButton extends StatelessWidget {
   const _FeedComposeEntryButton({
     required this.onTap,
@@ -8577,17 +11441,52 @@ class _FeedComposeEntryButton extends StatelessWidget {
 class _FeedEmptyState extends StatelessWidget {
   const _FeedEmptyState({
     required this.latestCapture,
+    required this.scope,
+    required this.signedIn,
+    required this.hasFriends,
     required this.remoteFeedFailed,
+    required this.friendFeedFailed,
     required this.onShared,
+    required this.onLogin,
   });
 
   final app_data.SkyCapture? latestCapture;
+  final _FeedScope scope;
+  final bool signedIn;
+  final bool hasFriends;
   final bool remoteFeedFailed;
+  final bool friendFeedFailed;
   final Future<void> Function() onShared;
+  final VoidCallback onLogin;
 
   @override
   Widget build(BuildContext context) {
     final capture = latestCapture;
+    final title = switch (scope) {
+      _FeedScope.all => '아직 공유한 하늘이 없어요',
+      _FeedScope.friends => !signedIn
+          ? '로그인이 필요해요'
+          : friendFeedFailed
+              ? '친구 피드를 불러오지 못했어요'
+              : hasFriends
+                  ? '아직 친구가 공유한 하늘이 없어요'
+                  : '아직 연결된 하늘 친구가 없어요',
+    };
+    final message = switch (scope) {
+      _FeedScope.all => remoteFeedFailed
+          ? '피드를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.'
+          : capture == null
+              ? '마음에 남은 하늘을 피드에 남겨보세요.'
+              : '최근에 담은 하늘을 피드에 공유할 수 있어요.',
+      _FeedScope.friends => !signedIn
+          ? '로그인 후 친구들이 공유한 하늘을 모아볼 수 있어요.'
+          : friendFeedFailed
+              ? '친구 정보를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.'
+              : hasFriends
+                  ? '친구들이 오늘의 하늘을 공유하면 여기에 모여요.'
+                  : '마이페이지에서 친구 코드를 주고받아 하늘 친구를 맺어보세요.',
+    };
+
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(22),
@@ -8614,7 +11513,7 @@ class _FeedEmptyState extends StatelessWidget {
           ),
           const SizedBox(height: 14),
           Text(
-            '아직 공유한 하늘이 없어요',
+            title,
             textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.bodyLarge?.copyWith(
                   color: CloudColors.textPrimary,
@@ -8625,11 +11524,7 @@ class _FeedEmptyState extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Text(
-            remoteFeedFailed
-                ? '피드를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.'
-                : capture == null
-                    ? '마음에 남은 하늘을 피드에 남겨보세요.'
-                    : '최근에 담은 하늘을 피드에 공유할 수 있어요.',
+            message,
             textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                   color: CloudColors.textSecondary,
@@ -8638,7 +11533,7 @@ class _FeedEmptyState extends StatelessWidget {
                   letterSpacing: 0,
                 ),
           ),
-          if (capture != null) ...[
+          if (scope == _FeedScope.all && capture != null) ...[
             const SizedBox(height: 18),
             SizedBox(
               width: double.infinity,
@@ -8650,6 +11545,21 @@ class _FeedEmptyState extends StatelessWidget {
                 ),
                 icon: const Icon(Icons.ios_share_rounded),
                 label: const Text('최근 하늘 피드에 공유하기'),
+              ),
+            ),
+          ] else if (scope == _FeedScope.friends && !signedIn) ...[
+            const SizedBox(height: 18),
+            TextButton.icon(
+              onPressed: onLogin,
+              icon: const Icon(Icons.login_rounded, size: 18),
+              label: const Text('로그인'),
+              style: TextButton.styleFrom(
+                foregroundColor: CloudColors.accent,
+                textStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 0,
+                    ),
               ),
             ),
           ],
@@ -8738,7 +11648,10 @@ class _FeedComposeSheetState extends State<_FeedComposeSheet> {
   void initState() {
     super.initState();
     _selectedCapture = widget.initialCapture;
-    _captionController.text = widget.initialCaption;
+    _captionController.text =
+        widget.initialCaption.trim() == _defaultFeedCaption
+            ? ''
+            : widget.initialCaption;
   }
 
   @override
@@ -10810,11 +13723,11 @@ class _FeedPostCard extends StatelessWidget {
                     ),
                   ),
                   Positioned(
-                    left: 14,
-                    bottom: 12,
+                    left: 12,
+                    bottom: 10,
                     child: Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 7),
+                          horizontal: 10, vertical: 6),
                       decoration: BoxDecoration(
                         color: Colors.white.withValues(alpha: 0.82),
                         borderRadius: BorderRadius.circular(999),
@@ -10835,7 +13748,7 @@ class _FeedPostCard extends StatelessWidget {
             ),
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -10872,20 +13785,20 @@ class _FeedPostCard extends StatelessWidget {
                     ),
                   ],
                 ),
-                const SizedBox(height: 9),
+                const SizedBox(height: 7),
                 Text(
                   item.caption,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                         color: CloudColors.textPrimary,
-                        fontSize: 14,
-                        height: 1.55,
+                        fontSize: 13.5,
+                        height: 1.45,
                         fontWeight: FontWeight.w500,
                         letterSpacing: 0,
                       ),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 10),
                 Wrap(
                   spacing: 6,
                   runSpacing: 6,
@@ -10917,7 +13830,7 @@ class _FeedEditButton extends StatelessWidget {
         borderRadius: BorderRadius.circular(999),
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -10962,7 +13875,7 @@ class _FeedCommentButton extends StatelessWidget {
         borderRadius: BorderRadius.circular(999),
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -11012,7 +13925,7 @@ class _FeedLikeButton extends StatelessWidget {
         borderRadius: BorderRadius.circular(999),
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -11049,7 +13962,7 @@ class _FeedChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.12),
         borderRadius: BorderRadius.circular(999),

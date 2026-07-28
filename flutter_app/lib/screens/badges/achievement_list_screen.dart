@@ -29,7 +29,7 @@ class _AchievementListScreenState extends State<AchievementListScreen> {
       if (!mounted) {
         return;
       }
-      unawaited(_clearUnseenAchievements(unseenBadgeIds));
+      unawaited(_markAchievementsViewed(unseenBadgeIds));
     });
   }
 

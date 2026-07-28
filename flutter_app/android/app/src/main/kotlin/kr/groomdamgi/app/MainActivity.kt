@@ -1,4 +1,4 @@
-package com.example.groom_damgi
+package kr.groomdamgi.app
 
 import io.flutter.embedding.android.FlutterActivity
 

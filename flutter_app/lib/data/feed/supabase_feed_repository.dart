@@ -49,7 +49,7 @@ class SupabaseFeedRepository implements FeedRepository {
         .select()
         .eq('is_hidden', false)
         .eq('feed_date', _formatDateOnly(feedDate))
-        .order('updated_at', ascending: false);
+        .order('created_at', ascending: false);
 
     return rows
         .whereType<Map<String, Object?>>()
@@ -90,7 +90,7 @@ class SupabaseFeedRepository implements FeedRepository {
     double cropX = 0,
     double cropY = 0,
   }) async {
-    final now = DateTime.now();
+    final now = DateTime.now().toUtc();
     final post = RemoteFeedPost(
       id: '',
       userId: userId,

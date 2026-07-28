@@ -2,6 +2,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:groom_damgi/data/app_data.dart';
 import 'package:groom_damgi/storage/in_memory_app_storage.dart';
 
+final _testFeedDate = DateTime(2026, 7, 15);
+const _testPhotoOne = 'data:image/jpeg;base64,AAAA';
+const _testPhotoTwo = 'data:image/jpeg;base64,BBBB';
+
 void main() {
   group('recordSkyCapture', () {
     test('adds captures while keeping collected cloud types unique', () {
@@ -125,6 +129,138 @@ void main() {
       expect(restored.unseenBadgeIds, contains('first_sky'));
       expect(restored.unseenCloudTypeNames, contains('sunset'));
     });
+
+    test('awards streak and cumulative day badges from distinct capture days',
+        () {
+      var state = AppState.empty();
+      final startDay = DateTime(2026, 1, 1, 12);
+
+      for (var dayIndex = 0; dayIndex < 100; dayIndex += 1) {
+        state = recordSkyCapture(
+          currentState: state,
+          capture: _capture(
+            id: 'capture-day-$dayIndex',
+            cloudType: CloudType.cumulus,
+            cloudName: '뭉게구름',
+            capturedAt: startDay.add(Duration(days: dayIndex)),
+          ),
+        );
+      }
+
+      expect(state.badgeProgress['week_streak']?.earned, isTrue);
+      expect(state.badgeProgress['month_streak']?.earned, isTrue);
+      expect(state.badgeProgress['hundred_days']?.earned, isTrue);
+      expect(
+        state.unseenBadgeIds,
+        containsAll(['week_streak', 'month_streak', 'hundred_days']),
+      );
+    });
+
+    test('awards dex completion badges by collected category', () {
+      var state = AppState.empty();
+
+      for (final (index, entry) in cloudDexCatalog.indexed) {
+        state = recordSkyCapture(
+          currentState: state,
+          capture: _capture(
+            id: 'capture-dex-${entry.type.name}',
+            cloudType: entry.type,
+            cloudName: entry.koreanName,
+            capturedAt: DateTime(2026, 3, 1 + index, 12),
+          ),
+        );
+      }
+
+      expect(state.badgeProgress['basic_dex_complete']?.earned, isTrue);
+      expect(state.badgeProgress['rare_dex_complete']?.earned, isTrue);
+      expect(state.badgeProgress['special_dex_complete']?.earned, isTrue);
+      expect(state.badgeProgress['phenomena_dex_complete']?.earned, isTrue);
+      expect(state.badgeProgress['dex_master']?.earned, isTrue);
+    });
+
+    test('awards sky moment badges from capture type and time of day', () {
+      var state = AppState.empty();
+      final capturedDay = DateTime(2026, 7, 15);
+
+      state = recordSkyCapture(
+        currentState: state,
+        capture: _capture(
+          id: 'capture-dawn',
+          cloudType: CloudType.sunrise,
+          cloudName: '일출하늘',
+          capturedAt: DateTime(
+            capturedDay.year,
+            capturedDay.month,
+            capturedDay.day,
+            5,
+          ),
+        ),
+      );
+      state = recordSkyCapture(
+        currentState: state,
+        capture: _capture(
+          id: 'capture-daytime',
+          cloudType: CloudType.cumulus,
+          cloudName: '뭉게구름',
+          capturedAt: DateTime(
+            capturedDay.year,
+            capturedDay.month,
+            capturedDay.day,
+            12,
+          ),
+        ),
+      );
+      state = recordSkyCapture(
+        currentState: state,
+        capture: _capture(
+          id: 'capture-dusk',
+          cloudType: CloudType.sunset,
+          cloudName: '노을하늘',
+          capturedAt: DateTime(
+            capturedDay.year,
+            capturedDay.month,
+            capturedDay.day,
+            18,
+          ),
+        ),
+      );
+      state = recordSkyCapture(
+        currentState: state,
+        capture: _capture(
+          id: 'capture-night',
+          cloudType: CloudType.moonCloud,
+          cloudName: '달구름',
+          capturedAt: DateTime(
+            capturedDay.year,
+            capturedDay.month,
+            capturedDay.day,
+            22,
+          ),
+        ),
+      );
+
+      expect(state.badgeProgress['dawn_captured']?.earned, isTrue);
+      expect(state.badgeProgress['dusk_captured']?.earned, isTrue);
+      expect(state.badgeProgress['night_captured']?.earned, isTrue);
+      expect(state.badgeProgress['moon_cloud']?.earned, isTrue);
+      expect(state.badgeProgress['full_day_cycle']?.earned, isTrue);
+    });
+
+    test('does not award social feed badges from capture records only', () {
+      final state = recordSkyCapture(
+        currentState: AppState.empty(),
+        capture: _capture(
+          id: 'capture-social-badges',
+          cloudType: CloudType.cumulus,
+          cloudName: '뭉게구름',
+        ),
+      );
+
+      expect(state.badgeProgress['first_like']?.earned, isNot(isTrue));
+      expect(state.badgeProgress['loved_sky']?.earned, isNot(isTrue));
+      expect(state.badgeProgress['sky_of_the_day']?.earned, isNot(isTrue));
+      expect(state.badgeProgress['sky_friend']?.earned, isNot(isTrue));
+    });
   });
 
   group('shareCaptureToFeed', () {
@@ -185,6 +321,8 @@ void main() {
       expect(secondShare.sharedFeedPosts.single.cropY, -0.35);
       expect(secondShare.sharedFeedPosts.single.id,
           firstShare.sharedFeedPosts.single.id);
+      expect(secondShare.badgeProgress['sky_of_the_day']?.earned, isTrue);
+      expect(secondShare.unseenBadgeIds, contains('sky_of_the_day'));
 
       final nextDayShare = shareCaptureToFeed(
         currentState: secondShare,
@@ -199,6 +337,11 @@ void main() {
       expect(nextDayShare.sharedFeedPosts.first.caption, '다음 날 하늘');
       expect(
           nextDayShare.sharedFeedPosts.first.feedDate, DateTime(2026, 7, 16));
+      expect(
+        nextDayShare.unseenBadgeIds
+            .where((badgeId) => badgeId == 'sky_of_the_day'),
+        hasLength(1),
+      );
     });
 
     test('updates feed post text without changing the source capture', () {
@@ -233,6 +376,218 @@ void main() {
       expect(updated.sharedFeedPosts.single.authorName, '구름담기');
       expect(updated.sharedFeedPosts.single.cropX, 0.2);
       expect(updated.sharedFeedPosts.single.cropY, -0.45);
+    });
+  });
+
+  group('feed achievement badges', () {
+    test('awards first like when the user likes another feed post', () {
+      final state = awardFirstFeedLikeBadge(
+        currentState: AppState.empty(),
+        earnedAt: DateTime(2026, 7, 15, 12),
+      );
+
+      expect(state.badgeProgress['first_like']?.earned, isTrue);
+      expect(state.unseenBadgeIds, contains('first_like'));
+      expect(state.badgeProgress['sky_friend']?.earned, isNot(isTrue));
+    });
+
+    test(
+        'awards loved sky for top liked user feed with ties and at least one like',
+        () {
+      final zeroLikeState = evaluateFeedStandingBadges(
+        currentState: AppState.empty(),
+        currentUserId: 'user-1',
+        feedDate: DateTime(2026, 7, 15),
+        earnedAt: DateTime(2026, 7, 15, 18),
+        posts: [
+          FeedAchievementPost(
+            ownerId: 'user-1',
+            feedDate: _testFeedDate,
+            likeCount: 0,
+            scoreTotal: 91,
+          ),
+          FeedAchievementPost(
+            ownerId: 'user-2',
+            feedDate: _testFeedDate,
+            likeCount: 0,
+            scoreTotal: 88,
+          ),
+        ],
+      );
+      expect(zeroLikeState.badgeProgress['loved_sky']?.earned, isNot(isTrue));
+
+      final tiedTopState = evaluateFeedStandingBadges(
+        currentState: zeroLikeState,
+        currentUserId: 'user-1',
+        feedDate: DateTime(2026, 7, 15),
+        earnedAt: DateTime(2026, 7, 15, 18, 5),
+        posts: [
+          FeedAchievementPost(
+            ownerId: 'user-1',
+            feedDate: _testFeedDate,
+            likeCount: 4,
+            scoreTotal: 91,
+          ),
+          FeedAchievementPost(
+            ownerId: 'user-2',
+            feedDate: _testFeedDate,
+            likeCount: 4,
+            scoreTotal: 88,
+          ),
+        ],
+      );
+
+      expect(tiedTopState.badgeProgress['loved_sky']?.earned, isTrue);
+      expect(tiedTopState.unseenBadgeIds, contains('loved_sky'));
+    });
+
+    test('does not award sky of the day from top scored feed standings', () {
+      final state = evaluateFeedStandingBadges(
+        currentState: AppState.empty(),
+        currentUserId: 'user-1',
+        feedDate: DateTime(2026, 7, 15),
+        earnedAt: DateTime(2026, 7, 15, 18),
+        posts: [
+          FeedAchievementPost(
+            ownerId: 'user-1',
+            feedDate: _testFeedDate,
+            likeCount: 1,
+            scoreTotal: 94,
+          ),
+          FeedAchievementPost(
+            ownerId: 'user-2',
+            feedDate: _testFeedDate,
+            likeCount: 7,
+            scoreTotal: 94,
+          ),
+          FeedAchievementPost(
+            ownerId: 'user-3',
+            feedDate: _testFeedDate,
+            likeCount: 2,
+            scoreTotal: 89,
+          ),
+        ],
+      );
+
+      expect(state.badgeProgress['sky_of_the_day']?.earned, isNot(isTrue));
+      expect(state.unseenBadgeIds, isNot(contains('sky_of_the_day')));
+    });
+
+    test('awards sky friend when the user has at least one friend', () {
+      final emptyFriendState = evaluateFriendBadges(
+        currentState: AppState.empty(),
+        friendCount: 0,
+        earnedAt: DateTime(2026, 7, 15, 18),
+      );
+      expect(
+          emptyFriendState.badgeProgress['sky_friend']?.earned, isNot(isTrue));
+
+      final state = evaluateFriendBadges(
+        currentState: emptyFriendState,
+        friendCount: 1,
+        earnedAt: DateTime(2026, 7, 15, 18, 5),
+      );
+
+      expect(state.badgeProgress['sky_friend']?.earned, isTrue);
+      expect(state.unseenBadgeIds, contains('sky_friend'));
+    });
+  });
+
+  group('timelapse records', () {
+    test('creates saved weekly timelapse records from completed week photos',
+        () {
+      var state = AppState.empty();
+      state = recordSkyCapture(
+        currentState: state,
+        capture: _capture(
+          id: 'last-week-1',
+          cloudType: CloudType.cumulus,
+          cloudName: '뭉게구름',
+          capturedAt: DateTime(2026, 7, 20, 10),
+          photoDataUrl: _testPhotoOne,
+        ),
+      );
+      state = recordSkyCapture(
+        currentState: state,
+        capture: _capture(
+          id: 'last-week-2',
+          cloudType: CloudType.sunset,
+          cloudName: '노을하늘',
+          capturedAt: DateTime(2026, 7, 22, 18),
+          photoDataUrl: _testPhotoTwo,
+        ),
+      );
+
+      final withTimelapse = ensureTimelapseRecords(
+        currentState: state,
+        today: DateTime(2026, 7, 28),
+        createdAt: DateTime(2026, 7, 28, 9),
+      );
+
+      final weeklyRecords = withTimelapse.timelapseRecords
+          .where((record) => record.type == TimelapseType.weekly)
+          .toList();
+      expect(weeklyRecords, hasLength(1));
+      expect(weeklyRecords.single.captureIds, ['last-week-1', 'last-week-2']);
+      expect(weeklyRecords.single.framePhotoDataUrls,
+          [_testPhotoOne, _testPhotoTwo]);
+      expect(weeklyRecords.single.thumbnailPhotoDataUrl, _testPhotoTwo);
+      expect(weeklyRecords.single.coverCloudType, CloudType.sunset.name);
+
+      final duplicateCheck = ensureTimelapseRecords(
+        currentState: withTimelapse,
+        today: DateTime(2026, 7, 28),
+        createdAt: DateTime(2026, 7, 28, 10),
+      );
+      expect(duplicateCheck.timelapseRecords, hasLength(1));
+    });
+
+    test('does not create timelapse records for the current unfinished week',
+        () {
+      final state = recordSkyCapture(
+        currentState: AppState.empty(),
+        capture: _capture(
+          id: 'current-week',
+          cloudType: CloudType.cumulus,
+          cloudName: '뭉게구름',
+          capturedAt: DateTime(2026, 7, 28, 10),
+          photoDataUrl: _testPhotoOne,
+        ),
+      );
+
+      final withTimelapse = ensureTimelapseRecords(
+        currentState: state,
+        today: DateTime(2026, 7, 28),
+        createdAt: DateTime(2026, 7, 28, 11),
+      );
+
+      expect(withTimelapse.timelapseRecords, isEmpty);
+    });
+
+    test('keeps timelapse records through json round trip', () {
+      final record = TimelapseRecord(
+        id: 'timelapse-weekly-2026-07-20-2026-07-26',
+        type: TimelapseType.weekly,
+        title: '7월 20일 주간 하늘',
+        rangeLabel: '2026.07.20 - 07.26',
+        periodStart: DateTime(2026, 7, 20),
+        periodEnd: DateTime(2026, 7, 26),
+        captureIds: const ['capture-1'],
+        framePhotoDataUrls: const [_testPhotoOne],
+        thumbnailPhotoDataUrl: _testPhotoOne,
+        coverCloudType: CloudType.cumulus.name,
+        createdAt: DateTime(2026, 7, 28, 9),
+      );
+      final state = AppState.empty().copyWith(
+        timelapseRecords: [record],
+      );
+
+      final restored = AppState.fromJson(state.toJson());
+
+      expect(restored.timelapseRecords, hasLength(1));
+      expect(restored.timelapseRecords.single.id, record.id);
+      expect(
+          restored.timelapseRecords.single.framePhotoDataUrls, [_testPhotoOne]);
     });
   });
 
@@ -294,6 +649,7 @@ SkyCapture _capture({
   DateTime? capturedAt,
   double confidence = 0.9,
   String description = 'Mock AI 분석 설명',
+  String? photoDataUrl,
 }) {
   return SkyCapture(
     id: id,
@@ -309,5 +665,6 @@ SkyCapture _capture({
       color: 95,
       sharpness: 91,
     ),
+    photoDataUrl: photoDataUrl,
   );
 }

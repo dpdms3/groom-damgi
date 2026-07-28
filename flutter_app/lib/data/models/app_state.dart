@@ -2,12 +2,14 @@ import 'badge_progress.dart';
 import 'cloud_dex_entry.dart';
 import 'feed_post.dart';
 import 'sky_capture.dart';
+import 'timelapse_record.dart';
 
 class AppState {
   const AppState({
     required this.captures,
     required this.badgeProgress,
     required this.sharedFeedPosts,
+    this.timelapseRecords = const [],
     this.unseenBadgeIds = const [],
     this.unseenCloudTypeNames = const [],
   });
@@ -17,6 +19,7 @@ class AppState {
       captures: [],
       badgeProgress: {},
       sharedFeedPosts: [],
+      timelapseRecords: [],
     );
   }
 
@@ -24,6 +27,7 @@ class AppState {
     final capturesJson = json['captures'];
     final badgesJson = json['badgeProgress'];
     final sharedFeedPostsJson = json['sharedFeedPosts'];
+    final timelapseRecordsJson = json['timelapseRecords'];
     final unseenBadgeIdsJson = json['unseenBadgeIds'];
     final unseenCloudTypeNamesJson = json['unseenCloudTypeNames'];
 
@@ -51,6 +55,17 @@ class AppState {
               .where((post) => post.id.isNotEmpty)
               .toList(growable: false)
           : const [],
+      timelapseRecords: timelapseRecordsJson is List
+          ? timelapseRecordsJson
+              .whereType<Map<String, Object?>>()
+              .map(TimelapseRecord.fromJson)
+              .where(
+                (record) =>
+                    record.id.isNotEmpty &&
+                    record.framePhotoDataUrls.isNotEmpty,
+              )
+              .toList(growable: false)
+          : const [],
       unseenBadgeIds: unseenBadgeIdsJson is List
           ? unseenBadgeIdsJson
               .whereType<String>()
@@ -71,6 +86,7 @@ class AppState {
   final List<SkyCapture> captures;
   final Map<String, BadgeProgress> badgeProgress;
   final List<FeedPost> sharedFeedPosts;
+  final List<TimelapseRecord> timelapseRecords;
   final List<String> unseenBadgeIds;
   final List<String> unseenCloudTypeNames;
 
@@ -86,6 +102,7 @@ class AppState {
     List<SkyCapture>? captures,
     Map<String, BadgeProgress>? badgeProgress,
     List<FeedPost>? sharedFeedPosts,
+    List<TimelapseRecord>? timelapseRecords,
     List<String>? unseenBadgeIds,
     List<String>? unseenCloudTypeNames,
   }) {
@@ -93,6 +110,7 @@ class AppState {
       captures: captures ?? this.captures,
       badgeProgress: badgeProgress ?? this.badgeProgress,
       sharedFeedPosts: sharedFeedPosts ?? this.sharedFeedPosts,
+      timelapseRecords: timelapseRecords ?? this.timelapseRecords,
       unseenBadgeIds: unseenBadgeIds ?? this.unseenBadgeIds,
       unseenCloudTypeNames: unseenCloudTypeNames ?? this.unseenCloudTypeNames,
     );
@@ -105,6 +123,8 @@ class AppState {
         (key, value) => MapEntry(key, value.toJson()),
       ),
       'sharedFeedPosts': sharedFeedPosts.map((post) => post.toJson()).toList(),
+      'timelapseRecords':
+          timelapseRecords.map((record) => record.toJson()).toList(),
       'unseenBadgeIds': unseenBadgeIds,
       'unseenCloudTypeNames': unseenCloudTypeNames,
     };

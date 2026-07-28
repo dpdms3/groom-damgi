@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -7,6 +9,26 @@ enum SupabaseConnectionStatus {
   disabled,
   ready,
   failed,
+}
+
+enum SupabaseAuthSessionEvent {
+  initialSession,
+  passwordRecovery,
+  signedIn,
+  signedOut,
+  tokenRefreshed,
+  userUpdated,
+  other,
+}
+
+class SupabaseAuthSessionChange {
+  const SupabaseAuthSessionChange({
+    required this.event,
+    this.userId,
+  });
+
+  final SupabaseAuthSessionEvent event;
+  final String? userId;
 }
 
 class SupabaseConnectionResult {
@@ -52,6 +74,32 @@ class SupabaseAppService {
     }
     final trimmed = value.trim();
     return trimmed.isEmpty ? null : trimmed;
+  }
+
+  Stream<SupabaseAuthSessionChange>? get authStateChanges {
+    final auth = client?.auth;
+    if (auth == null) {
+      return null;
+    }
+    return auth.onAuthStateChange.map(
+      (state) => SupabaseAuthSessionChange(
+        event: _authSessionEventFrom(state.event),
+        userId: state.session?.user.id,
+      ),
+    );
+  }
+
+  SupabaseAuthSessionEvent _authSessionEventFrom(AuthChangeEvent event) {
+    return switch (event) {
+      AuthChangeEvent.initialSession => SupabaseAuthSessionEvent.initialSession,
+      AuthChangeEvent.passwordRecovery =>
+        SupabaseAuthSessionEvent.passwordRecovery,
+      AuthChangeEvent.signedIn => SupabaseAuthSessionEvent.signedIn,
+      AuthChangeEvent.signedOut => SupabaseAuthSessionEvent.signedOut,
+      AuthChangeEvent.tokenRefreshed => SupabaseAuthSessionEvent.tokenRefreshed,
+      AuthChangeEvent.userUpdated => SupabaseAuthSessionEvent.userUpdated,
+      _ => SupabaseAuthSessionEvent.other,
+    };
   }
 
   Future<SupabaseConnectionResult> initializeAuth() async {
@@ -150,6 +198,7 @@ class SupabaseAppService {
 
   Future<SupabaseConnectionResult> sendPasswordResetEmail({
     required String email,
+    required String redirectTo,
   }) async {
     final auth = client?.auth;
     if (auth == null) {
@@ -160,7 +209,10 @@ class SupabaseAppService {
     }
 
     try {
-      await auth.resetPasswordForEmail(email.trim());
+      await auth.resetPasswordForEmail(
+        email.trim(),
+        redirectTo: redirectTo,
+      );
       return SupabaseConnectionResult(
         status: SupabaseConnectionStatus.ready,
         userId: auth.currentUser?.id,
@@ -242,6 +294,35 @@ class SupabaseAppService {
       );
     } catch (error, stackTrace) {
       debugPrint('Supabase password update failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      return SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.failed,
+        message: error.toString(),
+      );
+    }
+  }
+
+  Future<SupabaseConnectionResult> updateRecoveredPassword({
+    required String newPassword,
+  }) async {
+    final auth = client?.auth;
+    if (auth == null) {
+      return const SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.disabled,
+        message: 'Supabase URL/API key is not configured.',
+      );
+    }
+
+    try {
+      await auth.updateUser(
+        UserAttributes(password: newPassword),
+      );
+      return SupabaseConnectionResult(
+        status: SupabaseConnectionStatus.ready,
+        userId: auth.currentUser?.id,
+      );
+    } catch (error, stackTrace) {
+      debugPrint('Supabase recovered password update failed: $error');
       debugPrintStack(stackTrace: stackTrace);
       return SupabaseConnectionResult(
         status: SupabaseConnectionStatus.failed,

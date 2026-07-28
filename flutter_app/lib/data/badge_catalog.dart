@@ -123,7 +123,7 @@ const badgeCatalog = <BadgeDefinition>[
   BadgeDefinition(
     id: 'sky_of_the_day',
     title: '오늘의 하늘',
-    description: '오늘의 하늘로 선정되면 획득해요.',
+    description: '오늘의 하늘 피드에 하늘을 공유하면 획득해요.',
     assetName: 'sky_of_the_day',
     iconKey: 'star',
   ),
